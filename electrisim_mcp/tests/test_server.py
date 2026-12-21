@@ -195,7 +195,7 @@ async def test_edit_failure_on_the_page_is_an_error(backend, bridge):
 async def test_bad_op_is_refused_before_the_page_sees_it(backend, bridge):
     with FakePage(bridge) as page:
         result = await call(backend, bridge, 'edit_diagram', {'ops': [{'op': 'rename', 'id': '3'}]})
-    assert result.is_error and 'must be set, move, connect, delete or add' in text_of(result)
+    assert result.is_error and 'must be one of set, move, connect, delete, add, show, hide, new_diagram' in text_of(result)
     assert page.ops == []
 
 
@@ -204,3 +204,33 @@ async def test_edit_without_a_page_is_withdrawn_not_queued(backend, bridge):
                         {'ops': [{'op': 'delete', 'id': '3'}], 'wait_seconds': 1})
     assert result.is_error and 'Nothing was changed' in text_of(result)
     assert bridge.status()['pending'] == []
+
+
+async def test_read_diagram_passes_the_diagram_name(backend, bridge):
+    with FakePage(bridge) as page:
+        result = await call(backend, bridge, 'read_diagram', {'diagram': 'Feeder A'})
+    assert not result.is_error, text_of(result)
+    assert page.ops[0]['args']['diagram'] == 'Feeder A'
+
+
+async def test_read_diagram_without_a_name_sends_none(backend, bridge):
+    with FakePage(bridge) as page:
+        await call(backend, bridge, 'read_diagram', {})
+    assert 'diagram' not in page.ops[0]['args']
+
+
+async def test_edit_diagram_show_and_hide_go_to_the_named_diagram(backend, bridge):
+    ops = [{'op': 'show', 'ids': ['12']}, {'op': 'hide', 'ids': ['14']},
+           {'op': 'new_diagram', 'name': 'Sub B', 'ids': ['12']}]
+    done = {'ok': True, 'content': {'applied': 3, 'created': {'Sub B': '77'}, 'changed': ['12'], 'diagram': 'Feeder A'}}
+    with FakePage(bridge, op_outcome=done) as page:
+        result = await call(backend, bridge, 'edit_diagram', {'ops': ops, 'diagram': 'Feeder A'})
+    assert not result.is_error, text_of(result)
+    assert page.ops[0]['args'] == {'ops': ops, 'diagram': 'Feeder A'}
+
+
+async def test_show_without_a_diagram_is_refused_before_the_page_sees_it(backend, bridge):
+    with FakePage(bridge) as page:
+        result = await call(backend, bridge, 'edit_diagram', {'ops': [{'op': 'show', 'ids': ['3']}]})
+    assert result.is_error and 'show needs diagram' in text_of(result)
+    assert page.ops == []

@@ -59,6 +59,12 @@ name, centre position, main parameters and connections. edit_diagram changes it
 by those ids - parameters, moves, wires, deletions and new elements - as one
 undoable step; if any operation fails, nothing changes. Read before editing:
 cell ids are not the spec ids.
+
+A file can hold several diagrams of the one network: "Diagram 1" (the network
+as drawn) and sub-diagrams such as a substation or a feeder, each with its own
+layout. read_diagram lists their names; pass diagram="<name>" to read or edit
+one. Data, wires and deletions always change the network, so every diagram
+shows them; moves with a diagram given move the element in that diagram only.
 """
 
 Layout = Literal['auto', 'transmission', 'radial']
@@ -71,7 +77,15 @@ Each op is an object; they run in order as one undo step:
   {"op": "delete", "id": ID}                      with its wires
   {"op": "add", "type": "Load", "connect_to": BUS_ID, "params": {...}, "ref": "L1"}
                                                   place a palette element (x/y, or below connect_to)
+With "diagram" given (a sub-diagram name):
+  move acts in that diagram only; add puts the new element on it as well
+  {"op": "show", "ids": [ID, ...]}                put elements on it (one id may take x/y)
+  {"op": "hide", "ids": [ID, ...]}                take them off it (the network keeps them)
+Any time:
+  {"op": "new_diagram", "name": "Feeder A", "ids": [ID, ...]}   a new sub-diagram showing these
 ID is a cell id from read_diagram, or the ref of an element added earlier in the call."""
+
+EDIT_OPS = ('set', 'move', 'connect', 'delete', 'add', 'show', 'hide', 'new_diagram')
 
 
 def _origins():
@@ -256,8 +270,9 @@ def create_server(backend=None, bridge=None):
                     'connects to (with the wire id), plus counts by type and the current '
                     'selection. Filter with element_type (e.g. "Bus", "Load") or ids; '
                     'all_params lists every parameter; include_results adds the result boxes; '
-                    'include_types lists the element types edit_diagram can add. At most 400 '
-                    'elements are listed.',
+                    'include_types lists the element types edit_diagram can add. diagram names '
+                    'a sub-diagram: only what it shows is listed, at its places there; the '
+                    'answer always lists the diagram names. At most 400 elements are listed.',
         annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True,
                                     open_world_hint=False),
     )
@@ -267,32 +282,42 @@ def create_server(backend=None, bridge=None):
         all_params: bool = False,
         include_results: bool = False,
         include_types: bool = False,
+        diagram: str | None = None,
         wait_seconds: float = 15.0,
     ) -> dict[str, Any]:
         args = {'element_type': element_type, 'ids': ids or [], 'all_params': all_params,
                 'include_results': include_results, 'include_types': include_types}
+        if diagram:
+            args['diagram'] = diagram
         return run_on_page('read', args, wait_seconds)
 
     @server.tool(
         title='Edit diagram',
         description='Change the open Electrisim diagram by cell id (from read_diagram): set '
-                    'parameters, move, connect, delete or add elements. All ops apply as one '
+                    'parameters, move, connect, delete or add elements, and show or hide them on a '
+                    'sub-diagram named by diagram. All ops apply as one '
                     'step the user can undo with Ctrl+Z; if any op fails, none is applied and '
                     'the error says which. Study results on the diagram are not rerun.\n'
                     + EDIT_OPS_DOC,
         annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
                                     idempotent_hint=False, open_world_hint=False),
     )
-    def edit_diagram(ops: list[dict[str, Any]], wait_seconds: float = 30.0) -> dict[str, Any]:
+    def edit_diagram(ops: list[dict[str, Any]], diagram: str | None = None,
+                     wait_seconds: float = 30.0) -> dict[str, Any]:
         if not ops:
             raise ToolError('Give at least one op.\n' + EDIT_OPS_DOC)
         problems = []
         for i, op in enumerate(ops, 1):
-            if not isinstance(op, dict) or op.get('op') not in ('set', 'move', 'connect', 'delete', 'add'):
-                problems.append(f'op {i}: "op" must be set, move, connect, delete or add')
+            if not isinstance(op, dict) or op.get('op') not in EDIT_OPS:
+                problems.append(f'op {i}: "op" must be one of {", ".join(EDIT_OPS)}')
+            elif op['op'] in ('show', 'hide') and not diagram:
+                problems.append(f'op {i}: {op["op"]} needs diagram (a sub-diagram name)')
         if problems:
             raise ToolError('\n'.join(problems) + '\n' + EDIT_OPS_DOC)
-        return run_on_page('edit', {'ops': ops}, wait_seconds)
+        args = {'ops': ops}
+        if diagram:
+            args['diagram'] = diagram
+        return run_on_page('edit', args, wait_seconds)
 
     @server.tool(
         title='Bridge status',
