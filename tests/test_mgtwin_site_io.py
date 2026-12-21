@@ -139,3 +139,63 @@ def test_sofc_minimum_and_hot_standby_from_the_site():
     got = payload_to_site(_json(REF, 'reference_c003_revc2.diagram_payload.json'), site['id'], template=site)
     params = next(c for c in got['converters'] if c['id'] == 'SOFC02')['params']
     assert (params['p_min_pu'], params['hot_standby']) == (0.4, False)
+
+
+def test_a_transformer_breaker_is_kept_through_a_node():
+    """A breaker drawn at a transformer (et 't') joins its bus to a node at that winding (<transformer>.lv), the
+    transformer moved onto the node: a Site's switch joins two buses, and dropping it would leave a state no way to
+    open it."""
+    site = payload_to_site(_json(REF, 'reference_radial.diagram_payload.json'))
+    sw = {s['id']: s for s in site['switches']}
+    assert sw['CB_T1'] == {'id': 'CB_T1', 'from_bus': '20 kV substation', 'to_bus': 'Main transformer.lv',
+                           'normally_closed': True}
+    tr = next(t for t in site['transformers'] if t['id'] == 'Main transformer')
+    assert (tr['hv_bus'], tr['lv_bus']) == ('110 kV supply', 'Main transformer.lv')
+    assert {'id': 'Main transformer.lv', 'v_nom_kv': 20.0} in site['buses']
+    assert {'CB_A', 'CB_B', 'Wind feeder breaker'} <= set(sw)
+
+
+def test_names_a_state_uses_that_the_drawing_lacks():
+    """state_names_missing: the switches, sources and load transfers of a state the drawn payload does not have -
+    none for the state's own drawing, each one for a state written for another network."""
+    from mgtwin_site_io import state_names_missing
+    payload, site = _json(REF, 'reference_c003_revc2.diagram_payload.json'), _json(SPECS, 'c003_revC2_site_corrected.json')
+    assert all(state_names_missing(payload, site, i['id']) == [] for i in site['islands'])
+    other = {'islands': [{'id': 'X', 'energized_source_ids': [], 'open_switches': ['CB_NOT_DRAWN'],
+                          'closed_switches': ['CB_SOFC01_2'], 'load_factors': {'GHOST': 2.0}}],
+             'machines': [{'id': 'GEN_ELSEWHERE'}]}
+    assert state_names_missing(payload, other, 'X') == ['CB_NOT_DRAWN', 'GEN_ELSEWHERE', 'GHOST']
+
+
+def test_an_iec_inverse_relay_is_carried_as_idmt():
+    """A 51 on an IEC curve becomes Electrisim's IDMT relay on that curve (its time dial the TMS), IDTOC with a 50
+    beside it; a curve Electrisim has no IDMT form of stays definite time, with a note."""
+    from mgtwin_site_io import protection_settings
+    site = {'relays': [
+        {'id': 'R1', 'switch_id': 'CB1', 'pickup_a': 300, 'curve': 'IEC-SI', 'time_dial': 0.2},
+        {'id': 'R2', 'switch_id': 'CB2', 'functions': [{'ansi': '51', 'pickup_a': 250, 'curve': 'IEC-VI', 'time_dial': 0.15},
+                                                       {'ansi': '50', 'pickup_a': 2000}]},
+        {'id': 'R3', 'switch_id': 'CB3', 'pickup_a': 100, 'curve': 'IEEE-MI', 'time_dial': 0.4}]}
+    out, notes = protection_settings(site)
+    assert out['CB1'] == {'protection_type': 'ocr', 'oc_relay_type': 'IDMT', 'pickup_mode': 'manual',
+                          'curve_type': 'standard_inverse', 'I_s_a': '300', 'tms': '0.2'}
+    assert out['CB2'] == {'protection_type': 'ocr', 'oc_relay_type': 'IDTOC', 'pickup_mode': 'manual',
+                          'curve_type': 'very_inverse', 'I_s_a': '250', 'tms': '0.15', 'I_gg_a': '2000', 't_gg': '0.05'}
+    assert out['CB3']['oc_relay_type'] == 'DTOC' and out['CB3']['t_g'] == '0.4'
+    assert notes == ['R3: its 51 curve IEEE-MI is taken as definite time 0.4']
+
+
+def test_elements_sharing_a_first_word_keep_their_whole_names():
+    """CIGRE's loads are 'Load R1', 'Load CI3', ...: named by their first word they would all be 'Load'. Where the first
+    word is shared within its group the Site id is the whole name, and a state's load factor reaches that load only."""
+    def cell(name, kind, bus='b1', **kw):
+        return {'name': name, 'typ': f'{kind}{len(name)}', 'userFriendlyName': name, 'bus': bus, **kw}
+    payload = {'0': {'typ': 'PowerFlowPandaPower Parameters', 'frequency': '50'},
+               'b1': {'name': 'b1', 'typ': 'Bus0', 'userFriendlyName': 'B1', 'vn_kv': '20'},
+               'l1': cell('Load R1', 'Load', p_mw='1', q_mvar='0.1'), 'l2': cell('Load CI3', 'Load', p_mw='2', q_mvar='0.2'),
+               'l3': cell('IT_cordB (critical)', 'Load', p_mw='3', q_mvar='0.3')}
+    site = payload_to_site(payload)
+    assert sorted(ld['id'] for ld in site['loads']) == ['IT_cordB', 'Load CI3', 'Load R1']
+    site['islands'].append({'id': 'S', 'energized_source_ids': [], 'load_factors': {'Load R1': 2.0, 'IT_cordB': 0.5}})
+    p = apply_state(payload, site, 'S')
+    assert (p['l1']['p_mw'], p['l2']['p_mw'], p['l3']['p_mw']) == ('2.0', '2', '1.5')

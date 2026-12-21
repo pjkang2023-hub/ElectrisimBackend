@@ -194,10 +194,34 @@ def _first(name):
     return str(name or '').split(' ')[0]
 
 
+def _names(name):
+    """The names a Site may know a drawn element by: its full name and its first word."""
+    full = ' '.join(str(name or '').split())
+    return {full, _first(full)}
+
+
+def _site_ids(cells):
+    """{cell name: Site id} for loads, sources and earthing: an element's first word ('IT_cordB (critical)' ->
+    'IT_cordB'), or its whole name where the first word is shared within its group ('Load R1', 'Load CI3' - every
+    CIGRE load would otherwise be 'Load')."""
+    groups = {'Load': 'load', 'Generator': 'source', 'PCS': 'source', 'Grounding Transformer': 'earth'}
+    seen = {}
+    for v in cells.values():
+        g = groups.get(_kind(v))
+        if g:
+            seen.setdefault((g, _first(v.get('userFriendlyName'))), []).append(v)
+    out = {}
+    for (g, first), members in seen.items():
+        for v in members:
+            out[v['name']] = first if len(members) == 1 else ' '.join(str(v.get('userFriendlyName') or v['name']).split())
+    return out
+
+
 def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
     """
     A drawn diagram -> a Site (dict, as mgtwin reads it), in the diagram's normal state: switches as drawn (normally
-    closed when drawn closed), every element named by the first word of its name. Transformer impedances on their own
+    closed when drawn closed), every element named by the first word of its name (its whole name where that word is shared:
+    _site_ids). Transformer impedances on their own
     rating; branches on `s_base_mva`.
 
     A diagram holds no operating states or relays, and less about a converter than a Site does (grid forming, not
@@ -207,6 +231,7 @@ def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
     Site carries the drawn state alone (AS_DRAWN) and converters as droop grid-forming or grid-following.
     """
     cells = {k: v for k, v in payload.items() if isinstance(v, dict) and _kind(v)}
+    sid = _site_ids(cells)
     by_cell = {v.get('name'): v for v in cells.values()}
     bus_id = {v['name']: str(v.get('userFriendlyName') or v['name']) for v in cells.values() if _kind(v) == 'Bus'}
     kv = {bus_id[n]: float(v['vn_kv']) for n, v in by_cell.items() if n in bus_id}
@@ -217,6 +242,7 @@ def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
             'branches': [], 'transformers': [], 'switches': [], 'relays': [], 'converters': [], 'machines': [],
             'loads': [], 'grounding': [], 'islands': []}
     lines = {}
+    trafo_switches = []
     for v in cells.values():
         if _kind(v) != 'Line':
             continue
@@ -244,6 +270,10 @@ def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
                 'lv_config': 'wye_grounded' if vg.lower().endswith('n') else ('delta' if vg[1:2].lower() == 'd' else 'wye_ungrounded')})
         elif k == 'Switch':
             f = bus_id.get(v['bus'])
+            if str(v.get('et')) in ('t', 'trafo'):
+                # a transformer's breaker: placed after the loop, between the bus and a node at that winding
+                trafo_switches.append(v)
+                continue
             if str(v.get('et')) in ('l', 'line'):
                 br = lines.get(v['element'])
                 t = (br['to_bus'] if br['from_bus'] == f else br['from_bus']) if br else None
@@ -253,18 +283,18 @@ def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
                 site['switches'].append({'id': str(v.get('userFriendlyName') or v.get('name')), 'from_bus': f, 'to_bus': t,
                                          'normally_closed': str(v.get('closed', 'true')).lower() == 'true'})
         elif k == 'Load':
-            site['loads'].append({'id': _first(v.get('userFriendlyName')), 'bus': bus_id[v['bus']],
+            site['loads'].append({'id': sid[v['name']], 'bus': bus_id[v['bus']],
                                   'p_mw': float(v['p_mw']), 'q_mvar': float(v.get('q_mvar') or 0.0),
                                   'critical': '(critical)' in str(v.get('userFriendlyName'))})
         elif k == 'Generator':
-            site['machines'].append({'id': _first(v.get('userFriendlyName')), 'bus': bus_id[v['bus']],
+            site['machines'].append({'id': sid[v['name']], 'bus': bus_id[v['bus']],
                                      's_rated_mva': float(v['sn_mva']), 'h_sec': float(v.get('dyn_H') or 1.0),
                                      'xd_subtransient_pu': float(v.get('xdss_pu') or 0.15),
                                      'droop_pu': float(v.get('dyn_gov_R') or 0.05)})
         elif k == 'PCS':
             src = by_cell.get(v.get('der')) or {}
             gfm = str(v.get('control')) == 'grid_forming'
-            conv = {'id': _first(v.get('userFriendlyName')), 'bus': bus_id[v['bus']], 's_rated_mva': float(v['s_rated_mva']),
+            conv = {'id': sid[v['name']], 'bus': bus_id[v['bus']], 's_rated_mva': float(v['s_rated_mva']),
                     'control': 'grid_forming_droop' if gfm else 'grid_following',
                     'params': {'i_limit_transient_pu': float(v.get('current_limit_pu') or 1.2),
                                **({'p_f_droop_pu': float(v.get('droop_pf_percent') or 4) / 100,
@@ -277,9 +307,24 @@ def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
                 conv['params']['hot_standby'] = str(src.get('hot_standby', 'yes')).strip().lower() not in ('no', 'false', '0')
             site['converters'].append(conv)
         elif k == 'Grounding Transformer':
-            site['grounding'].append({'id': _first(v.get('userFriendlyName')), 'bus': bus_id[v['bus']],
+            site['grounding'].append({'id': sid[v['name']], 'bus': bus_id[v['bus']],
                                       'kind': 'low_resistance_grounded', 'z0_ohm': float(v.get('r_n_ohm') or 0.0),
                                       'available_when_islanded': True})
+    # A transformer's breaker: a Site's switch joins two buses, so the winding it switches gets a node of its own
+    # (<transformer>.hv / .lv) and the breaker joins the drawn bus to it. Without the node the breaker would vanish
+    # from the Site, and a state could not open it.
+    trafos = {v['name']: t for v in cells.values() if _kind(v) == 'Transformer'
+              for t in site['transformers'] if t['id'] == str(v.get('userFriendlyName') or v['name'])}
+    for v in trafo_switches:
+        f, tr = bus_id.get(v['bus']), trafos.get(v.get('element'))
+        side = 'hv' if tr and tr['hv_bus'] == f else 'lv' if tr and tr['lv_bus'] == f else None
+        if side is None:
+            continue
+        node = f"{tr['id']}.{side}"
+        site['buses'].append({'id': node, 'v_nom_kv': kv[f]})
+        tr[f'{side}_bus'] = node
+        site['switches'].append({'id': str(v.get('userFriendlyName') or v.get('name')), 'from_bus': f, 'to_bus': node,
+                                 'normally_closed': str(v.get('closed', 'true')).lower() == 'true'})
     # in id order: a diagram's cells come in whatever order its keys were written
     for key in ('buses', 'branches', 'transformers', 'switches', 'converters', 'machines', 'loads', 'grounding'):
         site[key].sort(key=lambda x: str(x['id']))
@@ -313,7 +358,7 @@ def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
             for k, v in (mach_t.get(m['id']) or {}).items():
                 m.setdefault(k, copy.deepcopy(v))
     else:
-        on = [_first(v.get('userFriendlyName')) for v in cells.values() if _kind(v) in ('PCS', 'Generator')
+        on = [sid[v['name']] for v in cells.values() if _kind(v) in ('PCS', 'Generator')
               and str(v.get('in_service', 'true')).lower() == 'true']
         has_grid = any(_kind(v) == 'External Grid' for v in cells.values())
         site['islands'] = [{'id': 'AS_DRAWN', 'description': 'the diagram as drawn', 'grid_connected': has_grid,
@@ -328,11 +373,16 @@ DIFF_SLOPE, DIFF_T_S, BUS_DIFF_T_S, INST_T_S = 0.3, 0.03, 0.05, 0.05
 
 
 #: The protection fields protection_settings writes on a switch; every other is cleared when they are applied.
-PROTECTION_FIELDS = ('protection_type', 'oc_relay_type', 'pickup_mode', 'I_diff_a', 'diff_slope', 'I_g_a', 'I_gg_a',
+PROTECTION_FIELDS = ('protection_type', 'oc_relay_type', 'pickup_mode', 'curve_type', 'I_s_a', 'tms', 'I_diff_a', 'diff_slope', 'I_g_a', 'I_gg_a',
                      't_g', 't_gg', 'I_e_a', 't_e', 'bdiff_i_a', 'bdiff_slope', 'bdiff_t_s', 'bf_time_s',
                      'bf_transfer_trip', 'zdiff_zones')
 #: Breaker-failure (50BF) timer Electrisim assumes where a Site's 50BF gives none (its time_dial, in seconds).
 BF_T_S = 0.15
+
+
+#: A Site relay's IEC curve as Electrisim's IDMT curve_type (IEC 60255-151). Other curves are taken as definite time.
+IEC_CURVES = {'IEC-SI': 'standard_inverse', 'IEC-NI': 'standard_inverse', 'IEC-VI': 'very_inverse',
+              'IEC-EI': 'extremely_inverse', 'IEC-LI': 'long_inverse', 'IEC-LTI': 'long_inverse'}
 
 
 def protection_settings(site, group='A', fault_type=None, zones=False):
@@ -340,7 +390,8 @@ def protection_settings(site, group='A', fault_type=None, zones=False):
     The Site's relay settings as Electrisim's switch protection fields, the elements active in settings group
     `group`: {breaker id: {field: value (str)}}, and notes naming what could not be carried. A switch carries one
     relay type and add-ons: 87L / 87T -> the differential relay (I_diff_a, diff_slope, t_g); else 51 / 67 (with a 50
-    its I>>) -> a definite-time OCR in manual pickup (I_g_a, t_g); else 51N / 51G / 67N -> the earth-fault relay (I_e_a,
+    its I>>) -> an OCR in manual pickup, IDMT on the relay's IEC curve (curve_type, I_s_a, tms; IDTOC with a 50) or
+    definite time for any other curve (I_g_a, t_g); else 51N / 51G / 67N -> the earth-fault relay (I_e_a,
     t_e); 87B -> the bus differential add-on (bdiff_i_a, ...); 50BF -> its breaker's bf_time_s (its time_dial, else
     BF_T_S) - with zone_buses, the buses on its breaker's sides it trips beyond its own board, bf_transfer_trip
     too. For a study of single-phase faults (`fault_type` '1ph') a relay with both carries its earth element
@@ -379,10 +430,20 @@ def protection_settings(site, group='A', fault_type=None, zones=False):
             timed = [f for f in phase if f['ansi'] != '50'] or phase
             inst = [f for f in phase if f['ansi'] == '50']
             el = min(timed, key=lambda f: f['pickup_a'])
-            fields.update({'protection_type': 'ocr', 'oc_relay_type': 'DTOC', 'pickup_mode': 'manual',
-                           'I_g_a': str(el['pickup_a']), 't_g': str(el.get('time_dial') or 0.5),
-                           'I_gg_a': str(inst[0]['pickup_a'] if inst else 1e6), 't_gg': str(INST_T_S)})
-            if el.get('curve') and el['curve'].upper() != 'DT':
+            curve = IEC_CURVES.get(str(el.get('curve') or '').upper()) if el['ansi'] != '50' else None
+            if curve:
+                # an inverse-time element: Electrisim's IDMT relay on the same curve, its time dial as the TMS;
+                # with a 50 beside it, IDTOC (the 50 its I>> stage)
+                fields.update({'protection_type': 'ocr', 'oc_relay_type': 'IDTOC' if inst else 'IDMT',
+                               'pickup_mode': 'manual', 'curve_type': curve, 'I_s_a': str(el['pickup_a']),
+                               'tms': str(el.get('time_dial') or 1.0)})
+                if inst:
+                    fields.update({'I_gg_a': str(inst[0]['pickup_a']), 't_gg': str(INST_T_S)})
+            else:
+                fields.update({'protection_type': 'ocr', 'oc_relay_type': 'DTOC', 'pickup_mode': 'manual',
+                               'I_g_a': str(el['pickup_a']), 't_g': str(el.get('time_dial') or 0.5),
+                               'I_gg_a': str(inst[0]['pickup_a'] if inst else 1e6), 't_gg': str(INST_T_S)})
+            if not curve and el.get('curve') and el['curve'].upper() != 'DT':
                 notes.append(f"{r['id']}: its {el['ansi']} curve {el['curve']} is taken as definite time {el.get('time_dial')}")
             if earth and fault_type != '3ph':
                 notes.append(f"{r['id']}: its earth element is not carried - one relay type per breaker")
@@ -423,11 +484,33 @@ def apply_protection(payload, site, group='A', fault_type=None, zones=False):
     return p, notes
 
 
+def state_names_missing(payload, site, state_id):
+    """
+    The names a state acts on that the drawn payload does not have - its switches, its sources and its load
+    transfers - as apply_state matches them. A state from another network, or a renamed element, would otherwise
+    be ignored without a word and the study run in the drawn state.
+    """
+    state = next(s for s in site['islands'] if s['id'] == state_id)
+    switches, firsts = set(), set()
+    for v in payload.values():
+        if not isinstance(v, dict):
+            continue
+        name, t = str(v.get('userFriendlyName', '')), str(v.get('typ', ''))
+        if t.startswith('Switch'):
+            switches.add(name)
+        firsts |= _names(name)
+    sources = {c['id'] for c in site.get('converters', [])} | {m['id'] for m in site.get('machines', [])}
+    missing = [n for n in (state.get('open_switches') or []) + (state.get('closed_switches') or []) if n not in switches]
+    missing += [n for n in sorted(sources) if n not in firsts]
+    missing += [n for n in (state.get('load_factors') or {}) if n not in firsts]
+    return sorted(set(missing))
+
+
 def apply_state(payload, site, state_id, typ=None, extra=None, load_scale=None, also_off=()):
     """
     The drawn payload in one of the Site's operating states: as mgtwin reads a state, the payload draws normally open
     switches open; the state opens its open_switches and closes its closed_switches (a transfer's second legs, a tie);
-    its sources are in or out of service (a converter's or machine's cell named by its id's first word); its
+    its sources are in or out of service (a converter's or machine's cell named by its id: its first word, or its whole name); its
     load_factors scale its loads - a load_scale given here replaces the factor for that load. `typ` / `extra` set the
     study (cell '0'), `also_off` takes further sources out.
     """
@@ -448,11 +531,13 @@ def apply_state(payload, site, state_id, typ=None, extra=None, load_scale=None, 
             v['closed'] = 'false'
         if t.startswith('Switch') and name in closes:
             v['closed'] = 'true'
-        if (t.startswith('PCS') or t.startswith('Generator')) and _first(name) in sources:
-            v['in_service'] = 'true' if _first(name) in on else 'false'
-        if t.startswith('Generator') and _first(name) in on:
+        known = _names(name)
+        if (t.startswith('PCS') or t.startswith('Generator')) and known & sources:
+            v['in_service'] = 'true' if known & on else 'false'
+        if t.startswith('Generator') and known & on:
             v['slack'] = 'true'
-        if t.startswith('Load') and _first(name) in scale:
-            k = scale[_first(name)]
+        hit = next((n for n in (' '.join(name.split()), _first(name)) if n in scale), None)
+        if t.startswith('Load') and hit is not None:
+            k = scale[hit]
             v['p_mw'], v['q_mvar'] = str(float(v['p_mw']) * k), str(float(v['q_mvar']) * k)
     return p

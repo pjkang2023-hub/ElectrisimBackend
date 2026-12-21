@@ -55,15 +55,37 @@ def check_design(diagram, site_id='DRAWN', s_base_mva=50.0, template=None):
     from mgtwin_site_io import payload_to_site
     site = payload_to_site(diagram, site_id, s_base_mva, template=template)
     report = run_all(_site_model(site))
+    # The units gate asks every branch to be per-unit on the one site base. A drawn network with more than one
+    # voltage level has each branch on its own level's base (its buses' nominal kV), which is the usual convention
+    # and not a data error: those warnings are folded into one note rather than one per cable.
+    zone = _zone_base_branches(site)
+    kept = [f for f in report.findings
+            if not (f.gate == 'units' and f.severity == Severity.WARN and f.scope in zone
+                    and f.message.startswith('pu impedance refers to'))]
     findings = [{'gate': f.gate, 'severity': f.severity.value, 'scope': f.scope, 'message': f.message,
-                 'remedy': f.remedy} for f in report.findings if f.severity != Severity.PASS]
+                 'remedy': f.remedy} for f in kept if f.severity != Severity.PASS]
     by_gate = {}
-    for f in report.findings:
+    for f in kept:
         by_gate.setdefault(f.gate, {'fail': 0, 'warn': 0, 'pass': 0})[f.severity.value] += 1
+    folded = len(report.findings) - len(kept)
+    notes = [f"{folded} branch{'es are' if folded != 1 else ' is'} per-unit on {'their' if folded != 1 else 'its'} "
+             f"own voltage level ({', '.join(f'{k:g} kV' for k in sorted(set(zone.values())))}), not "
+             f"the site base of {site['base']['v_base_kv']:g} kV - the usual convention for a network with more than "
+             "one voltage level, so mgtwin's units gate is not asked to warn about each one."] if folded else []
     return {'site_id': site['id'], 'mgtwin_version': mgtwin.__version__,
             'states': [i['id'] for i in site['islands']],
-            'counts': {s.value: len(report.by_severity(s)) for s in Severity},
-            'by_gate': by_gate, 'findings': findings}
+            'counts': {s.value: sum(1 for f in kept if f.severity == s) for s in Severity},
+            'by_gate': by_gate, 'findings': findings, 'notes': notes}
+
+
+def _zone_base_branches(site):
+    """{branch id: kV} for the branches per-unit on their own voltage level: the site's MVA base, and a kV base
+    that is both its buses' nominal voltage."""
+    kv = {b['id']: b['v_nom_kv'] for b in site.get('buses', [])}
+    s_base = site['base']['s_base_mva']
+    return {br['id']: br['v_base_kv'] for br in site.get('branches', [])
+            if abs(br['s_base_mva'] - s_base) < 1e-9 and br['v_base_kv'] != site['base']['v_base_kv']
+            and kv.get(br['from_bus']) == br['v_base_kv'] == kv.get(br['to_bus'])}
 
 
 def _envelope(site):

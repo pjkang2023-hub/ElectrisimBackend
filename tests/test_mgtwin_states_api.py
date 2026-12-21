@@ -43,6 +43,19 @@ def test_a_study_runs_in_the_state_asked_for(client):
     _, normal = _post(client, '/', payload)
     assert sum(ld['p_mw'] for ld in normal['loads']) == pytest.approx(30.0)
     assert 'X-Electrisim-State' not in _post(client, '/', payload)[0].headers
+    assert 'X-Electrisim-State-Missing' not in r.headers
+
+
+def test_a_state_from_another_network_says_what_it_could_not_apply(client):
+    """A state whose switches or loads the drawing does not have runs with what it can apply, and the response
+    names the rest (X-Electrisim-State-Missing), so the page can say the study did not run in that state."""
+    payload, site = _json('reference_c003_revc2.diagram_payload.json'), _json('c003_revC2_site_corrected.json')
+    site['islands'].append({'id': 'ELSEWHERE', 'energized_source_ids': [], 'open_switches': ['CB_NOT_DRAWN'],
+                            'closed_switches': [], 'load_factors': {'GHOST': 2.0}})
+    r, _ = _post(client, '/', {**payload, 'mgtwin_state': {'site': site, 'state_id': 'ELSEWHERE'}},
+                 headers={'Origin': 'http://127.0.0.1:5501'})
+    assert r.status_code == 200 and r.headers['X-Electrisim-State-Missing'] == 'CB_NOT_DRAWN, GHOST'
+    assert 'X-Electrisim-State-Missing' in r.headers.get('Access-Control-Expose-Headers', '')
 
 
 def test_an_unknown_state_is_refused_clearly(client):
