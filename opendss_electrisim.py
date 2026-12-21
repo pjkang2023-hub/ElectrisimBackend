@@ -3636,8 +3636,8 @@ def create_transformer3w_element(dss, element_data, element_name, element_id, Bu
             cmd_parts.append(f"Taps=({tap_hv} {tap_mv} {tap_lv})")
         if noloadloss > 0:
             cmd_parts.append(f"%noloadloss={noloadloss}")
-        if i0_percent > 0:
-            cmd_parts.append(f"%imag={i0_percent}")
+        if i0_percent != 0:   # pandapower uses |i0|, always inductive
+            cmd_parts.append(f"%imag={abs(i0_percent)}")
 
         transformer_cmd = " ".join(cmd_parts)
         execute_dss_command(transformer_cmd)
@@ -3808,9 +3808,12 @@ def create_transformer_element(dss, element_data, element_name, element_id, Busb
             if noloadloss_percent > 0:
                 transformer_cmd += f" %noloadloss={noloadloss_percent}"
             
-            # %imag is the magnetizing current as % of rated current (scalar property)
-            if i0_percent > 0:
-                transformer_cmd += f" %imag={i0_percent}"
+            # %imag is the magnetizing current as % of rated current (scalar property).
+            # pandapower takes |i0| and always makes the branch inductive ("transformers always
+            # behave inductive"), whatever its sign: a negative i0 (MATPOWER transformer charging,
+            # GB reduced, case300) is the same magnetising current here, so both engines agree.
+            if i0_percent != 0:
+                transformer_cmd += f" %imag={abs(i0_percent)}"
             
             # Harmonic analysis property: XRConst
             # When Yes, X/R ratio is constant for all frequencies (series RL model)
@@ -3836,12 +3839,6 @@ def create_transformer_element(dss, element_data, element_name, element_id, Busb
                 cmd = f'Transformer.{element_name}.enabled=no'
                 print(f"[OpenDSS] {cmd}")
                 dss.Text.Command(cmd)
-            elif i0_percent < 0:
-                # A negative no-load current is capacitive: MATPOWER's transformer charging, which
-                # pandapower keeps as the magnetising branch (GB reduced: -1 to -4 %). OpenDSS's
-                # %imag cannot be negative, so it is the capacitor it amounts to, at the HV terminal.
-                execute_dss_command(f"New Capacitor.{element_name}_i0 Bus1={bus_hv_name} Phases=3 "
-                                    f"kV={kv_hv} kvar={-i0_percent / 100.0 * sn_kva:.3f}")
             # print(f"Command: {transformer_cmd}")  # Reduced logging
             
             # Log loss parameters if they are included
@@ -3967,14 +3964,20 @@ def create_shunt_reactor_element(dss, element_data, element_name, element_id, Bu
             reactor_name = f"ShuntReactor_{element_name}"
             dss_class = 'Reactor' if q_kvar >= 0 else 'Capacitor'
 
-            if abs(q_kvar) < 1.0:
+            # A purely resistive shunt (MATPOWER's GS with no BS: case300's 0.6 kV buses) is
+            # still a load on its bus: only a shunt with neither P nor Q is left out.
+            resistive_only = abs(q_kvar) < 1.0 and p_mw > 0
+            if abs(q_kvar) < 1.0 and not resistive_only:
                 print(f"[OpenDSS] Skipping Reactor {reactor_name}: kvar={q_kvar:.6f} is too small (would produce NaN impedance)")
                 ShuntsDict[element_name] = reactor_name
                 ShuntsDictId[element_name] = element_id
                 created_elements.add(element_name)
                 return
 
-            if q_kvar >= 0:
+            if resistive_only:
+                execute_dss_command(f"New Reactor.{reactor_name} Bus1={bus_name} Phases=3 "
+                                    f"R={_opendss_shunt_rp_ohms(bus_voltage, p_mw):.6g} X=0")
+            elif q_kvar >= 0:
                 cmd_parts = [f"New Reactor.{reactor_name} Bus1={bus_name} Phases=3 kV={bus_voltage} kvar={q_kvar:.0f}"]
                 rp_ohms = _opendss_shunt_rp_ohms(bus_voltage, p_mw)
                 if rp_ohms is not None:
