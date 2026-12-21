@@ -10,8 +10,14 @@ back. Nothing here pushes into the browser - the page pulls.
 HTTP surface, all on 127.0.0.1:
 
     GET  /health   whether the bridge is up, and when the page last polled
-    GET  /next     the oldest pending diagram (200), or nothing (204)
-    POST /ack      {id, ok, cellsAdded, layout, error, errors}
+    GET  /next     the oldest pending job (200), or nothing (204)
+    POST /ack      {id, ok, cellsAdded, layout, error, errors} for a drawing,
+                   {id, ok, content, error} for a read or an edit
+
+Jobs are of three kinds. 'draw' (draw_diagram) carries a model to lay out.
+'read' and 'edit' (read_diagram, edit_diagram) carry args for the page's
+sldView/diagramOps.js. A read or an edit is never run late: if the page has
+not picked it up when the tool stops waiting, it is cancelled.
 
 Guard rails, because any web page the user has open can send requests to
 localhost:
@@ -25,6 +31,7 @@ localhost:
 
 Only the newest undelivered diagram is kept: if the page is closed while
 several are submitted, opening it draws the latest design, not every draft.
+Reads and edits are not superseded.
 """
 
 import itertools
@@ -53,11 +60,12 @@ RECENT_JOBS = 5
 #: duplicate diagram is worse than a missing one the caller already knows about.
 DELIVERED_TTL_S = 120.0
 
-_MAX_ACK_BYTES = 64 * 1024
+#: A read of a large diagram comes back in the ack, so allow a few megabytes.
+_MAX_ACK_BYTES = 4 * 1024 * 1024
 #: An oversized body is read and discarded up to this much before answering 413.
 #: Closing a socket with unread data makes Windows reset the connection, and the
 #: client would never see the status. Beyond this the client is not worth waiting for.
-_MAX_DRAIN_BYTES = 1024 * 1024
+_MAX_DRAIN_BYTES = 8 * 1024 * 1024
 
 
 class _ExclusiveServer(ThreadingHTTPServer):
@@ -79,16 +87,18 @@ class _ExclusiveServer(ThreadingHTTPServer):
 
 
 class Job:
-    """One diagram on its way to the page."""
+    """One diagram, read or edit on its way to the page."""
 
-    def __init__(self, job_id, model, layout, title):
+    def __init__(self, job_id, model, layout, title, kind='draw', args=None):
         self.id = job_id
+        self.kind = kind
+        self.args = args
         self.model = model
         self.layout = layout
         self.title = title
         self.created = time.monotonic()
         self.delivered_at = None
-        self.status = 'pending'  # pending | delivered | done | failed | superseded | expired
+        self.status = 'pending'  # pending | delivered | done | failed | superseded | expired | cancelled
         self.result = None
         self._done = threading.Event()
 
@@ -102,8 +112,20 @@ class Job:
         return self._done.wait(timeout)
 
     def describe(self):
-        return {'id': self.id, 'status': self.status, 'title': self.title,
+        if self.kind != 'draw':
+            # A read's content can be large; status needs only the outcome.
+            result = None if self.result is None else {'error': self.result.get('error'),
+                                                       'file': self.result.get('file')}
+            return {'id': self.id, 'kind': self.kind, 'status': self.status, 'result': result}
+        return {'id': self.id, 'kind': 'draw', 'status': self.status, 'title': self.title,
                 'layout': self.layout, 'result': self.result}
+
+    def offer(self):
+        """What /next hands the page."""
+        if self.kind == 'draw':
+            return {'id': self.id, 'kind': 'draw', 'model': self.model,
+                    'layout': self.layout, 'title': self.title}
+        return {'id': self.id, 'kind': self.kind, 'args': self.args}
 
 
 class Bridge:
@@ -165,14 +187,33 @@ class Bridge:
         with self._lock:
             self._expire_locked()
             for job in self._jobs.values():
-                if job.status == 'pending':
+                if job.status == 'pending' and job.kind == 'draw':
                     job.finish('superseded')
-            job = Job(f'd{next(self._ids)}', model, layout, title)
-            self._jobs[job.id] = job
-            # Keep the history short; only recent jobs are ever looked up.
-            while len(self._jobs) > 50:
-                self._jobs.popitem(last=False)
-            return job
+            return self._add_locked(Job(f'd{next(self._ids)}', model, layout, title))
+
+    def submit_op(self, kind, args):
+        """Queue a read or an edit of the diagram in view."""
+        if kind not in ('read', 'edit'):
+            raise ValueError(f'unknown job kind {kind!r}')
+        with self._lock:
+            self._expire_locked()
+            return self._add_locked(Job(f'{kind[0]}{next(self._ids)}', None, None, None,
+                                        kind=kind, args=args))
+
+    def cancel(self, job):
+        """Withdraw a job the page has not picked up. True if it was withdrawn."""
+        with self._lock:
+            if job.status == 'pending':
+                job.finish('cancelled')
+                return True
+            return False
+
+    def _add_locked(self, job):
+        self._jobs[job.id] = job
+        # Keep the history short; only recent jobs are ever looked up.
+        while len(self._jobs) > 50:
+            self._jobs.popitem(last=False)
+        return job
 
     def _next_locked(self, ready=True):
         self._last_poll = time.monotonic()
@@ -194,6 +235,14 @@ class Bridge:
         if job is None or job.status != 'delivered':
             return False
         ok = bool(payload.get('ok'))
+        if job.kind != 'draw':
+            error = payload.get('error')
+            job.finish('done' if ok else 'failed', {
+                'content': payload.get('content') if ok else None,
+                'error': None if ok else str(error or 'the page reported a failure')[:2000],
+                'file': None if payload.get('file') is None else str(payload.get('file'))[:200],
+            })
+            return True
         result = {
             'cells_added': payload.get('cellsAdded'),
             'layout': payload.get('layout'),
@@ -324,8 +373,7 @@ class Bridge:
                     if job is None:
                         self._send(204)
                     else:
-                        self._send(200, {'id': job.id, 'model': job.model,
-                                         'layout': job.layout, 'title': job.title})
+                        self._send(200, job.offer())
                 else:
                     self._send(404, {'error': 'Not found.'})
 
@@ -343,7 +391,7 @@ class Bridge:
                     if length > _MAX_ACK_BYTES:
                         self._drain(min(length, _MAX_DRAIN_BYTES))
                     self._send(413 if length > _MAX_ACK_BYTES else 400,
-                               {'error': 'Body must be a JSON object under 64 KB.'})
+                               {'error': 'Body must be a JSON object under 4 MB.'})
                     return
                 try:
                     payload = json.loads(self.rfile.read(length).decode('utf-8'))

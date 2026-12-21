@@ -69,9 +69,12 @@ def request(bridge, method, path, body=None, origin=PAGE_ORIGIN, host=None, head
 class FakePage:
     """Polls the bridge like mcpBridge.js and acknowledges with a chosen outcome."""
 
-    def __init__(self, bridge, outcome=None, ready=True):
+    def __init__(self, bridge, outcome=None, ready=True, op_outcome=None):
         self.bridge = bridge
         self.outcome = outcome or {'ok': True, 'cellsAdded': 19, 'layout': 'vertical'}
+        # What a read or an edit answers (sldView/diagramOps.js in the real page).
+        self.op_outcome = op_outcome or {'ok': True, 'content': {'counts': {'Bus': 2}, 'elements': []}}
+        self.ops = []
         # ready=False: Electrisim is open but no diagram file is.
         self.path = '/next' if ready else '/next?ready=0'
         self.drawn = []
@@ -81,7 +84,10 @@ class FakePage:
     def _run(self):
         while not self._stop.is_set():
             status, _, job = request(self.bridge, 'GET', self.path)
-            if status == 200:
+            if status == 200 and job.get('kind') in ('read', 'edit'):
+                self.ops.append(job)
+                request(self.bridge, 'POST', '/ack', {'id': job['id'], **self.op_outcome})
+            elif status == 200:
                 self.drawn.append(job)
                 request(self.bridge, 'POST', '/ack', {'id': job['id'], **self.outcome})
             time.sleep(0.05)
