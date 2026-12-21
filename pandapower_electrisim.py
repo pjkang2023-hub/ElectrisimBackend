@@ -543,7 +543,141 @@ def _electrisim_switch_res_for_output(net, sw_idx, row):
         return _fin(i_ka), _fin(p_from), _fin(q_from), _fin(p_to), _fin(q_to), _fin(loading)
 
 
-def _electrisim_bus_branch_p_q_sum(net, bus_idx):
+def _electrisim_build_bus_flow_index(net):
+    """
+    One pass over the solved net's branch, switch and slack tables, so the per-bus
+    result helpers below do not rescan every table for every bus (which made the
+    result loop O(buses x branches): ~2 minutes on 1,800-bus networks).
+
+    Build it after the power flow, use it for one pass over the buses, then drop it:
+    it is a snapshot of the current results. Each part keeps the order and the
+    tests of the per-bus code it replaces, so sums come out bit-identical. A part
+    that hits bad data is left as ``None`` and its helper falls back to the full
+    scan, which keeps that code's own error handling.
+    """
+    def _col(df, name):
+        if df is not None and name in df.columns:
+            return df[name].to_dict()
+        return None
+
+    def _val(col, i):
+        return 0.0 if col is None else col.get(i, 0.0)
+
+    idx = {'terminals': None, 'aux': None, 'slack': None}
+
+    # Branch terminals: bus -> [(p, q), ...] in the order the full scan adds them.
+    try:
+        terms = {}
+
+        def _add(bus, p, q):
+            terms.setdefault(bus, []).append((p, q))
+
+        def _two_ends(elm, res, a_col, b_col, pa, qa, pb, qb):
+            tab = getattr(net, elm, None)
+            rtab = getattr(net, res, None)
+            if tab is None or tab.empty or rtab is None or rtab.empty:
+                return
+            rset = set(rtab.index)
+            a_bus = tab[a_col].to_dict()
+            b_bus = tab[b_col].to_dict()
+            cpa, cqa, cpb, cqb = (_col(rtab, c) for c in (pa, qa, pb, qb))
+            for i in tab.index:
+                if i not in rset:
+                    continue
+                a, b = a_bus[i], b_bus[i]
+                _add(a, _val(cpa, i), _val(cqa, i))
+                if b == a:
+                    _add(a, _val(cpb, i), _val(cqb, i))
+                else:
+                    _add(b, _val(cpb, i), _val(cqb, i))
+
+        _two_ends('line', 'res_line', 'from_bus', 'to_bus',
+                  'p_from_mw', 'q_from_mvar', 'p_to_mw', 'q_to_mvar')
+        _two_ends('trafo', 'res_trafo', 'hv_bus', 'lv_bus',
+                  'p_hv_mw', 'q_hv_mvar', 'p_lv_mw', 'q_lv_mvar')
+        t3 = getattr(net, 'trafo3w', None)
+        r3 = getattr(net, 'res_trafo3w', None)
+        if t3 is not None and not t3.empty and r3 is not None and not r3.empty:
+            rset = set(r3.index)
+            sides = [(t3['%s_bus' % s].to_dict(), _col(r3, 'p_%s_mw' % s), _col(r3, 'q_%s_mvar' % s))
+                     for s in ('hv', 'mv', 'lv')]
+            for i in t3.index:
+                if i not in rset:
+                    continue
+                for bus_col, cp, cq in sides:
+                    _add(bus_col[i], _val(cp, i), _val(cq, i))
+        _two_ends('impedance', 'res_impedance', 'from_bus', 'to_bus',
+                  'p_from_mw', 'q_from_mvar', 'p_to_mw', 'q_to_mvar')
+        idx['terminals'] = terms
+    except Exception:
+        idx['terminals'] = None
+
+    # Aux buses behind closed, in-service bus-bus switches: bus -> [aux bus, ...].
+    try:
+        aux = {}
+        sw = getattr(net, 'switch', None)
+        if sw is not None and not sw.empty:
+            et = _col(sw, 'et')
+            # Raw column values (numpy scalars, as ``.loc`` gives them), so the
+            # closed / in-service tests below behave exactly like the full scan.
+            closed_c = dict(zip(sw.index, sw['closed'].values)) if 'closed' in sw.columns else None
+            ins_c = dict(zip(sw.index, sw['in_service'].values)) if 'in_service' in sw.columns else None
+            bus_c = sw['bus'].to_dict()
+            elm_c = sw['element'].to_dict()
+            names = net.bus['name'].to_dict()
+
+            def _is_aux(b):
+                if b not in names:
+                    return False
+                return str(names[b]).startswith('_electrisim_aux_')
+
+            for i in sw.index:
+                if str(et.get(i, '') if et is not None else '') != 'b':
+                    continue
+                closed = closed_c[i] if closed_c is not None else True
+                if closed is False or (isinstance(closed, (int, float)) and float(closed) == 0):
+                    continue
+                ins = ins_c[i] if ins_c is not None else True
+                if ins is False or (isinstance(ins, (int, float)) and float(ins) == 0):
+                    continue
+                a = int(bus_c[i])
+                b = int(elm_c[i])
+                if _is_aux(b):
+                    aux.setdefault(a, []).append(b)
+                if b != a and _is_aux(a):
+                    aux.setdefault(b, []).append(a)
+        idx['aux'] = aux
+    except Exception:
+        idx['aux'] = None
+
+    # Buses holding an in-service external grid or slack generator.
+    try:
+        slack = set()
+        eg = getattr(net, 'ext_grid', None)
+        if eg is not None and not eg.empty:
+            for i in eg.index:
+                b = int(eg.at[i, 'bus'])
+                ins = eg.at[i, 'in_service'] if 'in_service' in eg.columns else True
+                if ins is False or (isinstance(ins, (int, float)) and float(ins) == 0):
+                    continue
+                slack.add(b)
+        g = getattr(net, 'gen', None)
+        if g is not None and not g.empty and 'slack' in g.columns:
+            for i in g.index:
+                if not bool(g.at[i, 'slack']):
+                    continue
+                b = int(g.at[i, 'bus'])
+                ins = g.at[i, 'in_service'] if 'in_service' in g.columns else True
+                if ins is False or (isinstance(ins, (int, float)) and float(ins) == 0):
+                    continue
+                slack.add(b)
+        idx['slack'] = slack
+    except Exception:
+        idx['slack'] = None
+    return idx
+
+
+def _electrisim_bus_branch_p_q_sum(net, bus_idx, flow_index=None):
     """
     Compute "through power" for ``bus_idx`` from AC branch results (lines, 2W/3W trafos, impedances).
 
@@ -592,6 +726,13 @@ def _electrisim_bus_branch_p_q_sum(net, bus_idx):
         elif pt > 0:
             p_out += pt
             q_out_s += qt
+
+    if flow_index is not None and flow_index.get('terminals') is not None:
+        for p_term, q_term in flow_index['terminals'].get(bus_idx, ()):
+            _add_in_out(p_term, q_term)
+        if p_in >= p_out:
+            return p_in, q_in_s
+        return -p_out, -q_out_s
 
     try:
         if hasattr(net, "line") and net.line is not None and not net.line.empty \
@@ -663,11 +804,13 @@ def _electrisim_bus_branch_p_q_sum(net, bus_idx):
     return -p_out, -q_out_s
 
 
-def _electrisim_bus_linked_aux_buses(net, bus_idx):
+def _electrisim_bus_linked_aux_buses(net, bus_idx, flow_index=None):
     """
     ``_electrisim_aux_*`` bus indices joined to ``bus_idx`` by closed, in-service bus–bus
     switches (Electrisim's Bus–Switch–element export pattern).
     """
+    if flow_index is not None and flow_index.get('aux') is not None:
+        return list(flow_index['aux'].get(bus_idx, ()))
     aux = []
     try:
         if getattr(net, 'switch', None) is None or net.switch.empty:
@@ -701,7 +844,7 @@ def _electrisim_bus_linked_aux_buses(net, bus_idx):
     return aux
 
 
-def _electrisim_bus_aux_injection_sum(net, bus_idx):
+def _electrisim_bus_aux_injection_sum(net, bus_idx, flow_index=None):
     """
     Sum ``res_bus`` injections on ``_electrisim_aux_*`` buses linked to ``bus_idx`` via closed
     bus–bus switches (generator / load / shunt / storage behind a diagram switch).
@@ -720,7 +863,7 @@ def _electrisim_bus_aux_injection_sum(net, bus_idx):
     try:
         if not hasattr(net, 'res_bus') or net.res_bus is None or net.res_bus.empty:
             return p, q
-        for other in _electrisim_bus_linked_aux_buses(net, bus_idx):
+        for other in _electrisim_bus_linked_aux_buses(net, bus_idx, flow_index):
             if other not in net.res_bus.index:
                 continue
             p += _f(net.res_bus.at[other, 'p_mw'])
@@ -730,13 +873,15 @@ def _electrisim_bus_aux_injection_sum(net, bus_idx):
     return p, q
 
 
-def _electrisim_bus_has_slack(net, bus_idx):
+def _electrisim_bus_has_slack(net, bus_idx, flow_index=None):
     """
     True when an in-service external grid (or slack generator) sits on ``bus_idx`` — directly
     or on a linked ``_electrisim_aux_*`` bus behind a closed bus–bus switch.
     """
     buses = {bus_idx}
-    buses.update(_electrisim_bus_linked_aux_buses(net, bus_idx))
+    buses.update(_electrisim_bus_linked_aux_buses(net, bus_idx, flow_index))
+    if flow_index is not None and flow_index.get('slack') is not None:
+        return any(b in flow_index['slack'] for b in buses)
     try:
         if hasattr(net, 'ext_grid') and net.ext_grid is not None and not net.ext_grid.empty:
             for i in net.ext_grid.index:
@@ -823,7 +968,7 @@ def _electrisim_bus_branch_terminal_count(net, bus_idx):
     return n
 
 
-def _electrisim_bus_nodal_p_q_sum(net, bus_idx):
+def _electrisim_bus_nodal_p_q_sum(net, bus_idx, flow_index=None):
     """
     P/Q shown on the bus result label.
 
@@ -861,17 +1006,17 @@ def _electrisim_bus_nodal_p_q_sum(net, bus_idx):
 
     p_inj = _f(net.res_bus.at[bus_idx, 'p_mw'])
     q_inj = _f(net.res_bus.at[bus_idx, 'q_mvar'])
-    p_aux, q_aux = _electrisim_bus_aux_injection_sum(net, bus_idx)
+    p_aux, q_aux = _electrisim_bus_aux_injection_sum(net, bus_idx, flow_index)
 
     p_local = p_inj + p_aux
     q_local = q_inj + q_aux
 
     # Slack / reference bus: show the net local injection only (the branch re-exports
     # that same power). res_bus already nets all elements.
-    if _electrisim_bus_has_slack(net, bus_idx):
+    if _electrisim_bus_has_slack(net, bus_idx, flow_index):
         return p_local, q_local
 
-    p_br, q_br = _electrisim_bus_branch_p_q_sum(net, bus_idx)
+    p_br, q_br = _electrisim_bus_branch_p_q_sum(net, bus_idx, flow_index)
     mag_local = math.hypot(p_local, q_local)
     mag_br = math.hypot(p_br, q_br)
 
@@ -5248,8 +5393,127 @@ def _electrisim_source_dc_vm(net, index):
     return net.res_bus_dc.at[bus, 'vm_pu'] if bus in net.res_bus_dc.index else None
 
 
+class _ElectrisimRowBatch:
+    """Rows for one pandapower table, created together with the vectorised create_* call.
+
+    pandapower's single-row create_* rewrites the whole table for every row, so a 3,000-line grid
+    spent most of its build time there. add() takes the same keywords as the single-row call,
+    hands out the index that call would have given (one past the table's highest index), and keeps
+    the row; flush() creates the rows, one call per set of keywords used, and puts the table back
+    in index order. Code that reads the table must flush first.
+
+    The batch functions fill a few things differently from the single-row ones (None stored as '',
+    some defaults left out, new columns in another order), so the first row goes through the
+    single-row call, which sets the table's columns, and `defaults` puts back what the single-row
+    call would have written for the others.
+    """
+
+    def __init__(self, net, table, create_one, create_many, renames=None, defaults=None,
+                 after_first=None, after_flush=None, write_after=()):
+        self.write_after = set(write_after)  # keywords the batch call mishandles: written straight into the table
+        self.after_first = after_first      # run right after the single-row call (as the old code did)
+        self.after_flush = after_flush      # run once every row exists
+        self.net = net
+        self.table = table
+        self.create_one = create_one
+        self.create_many = create_many
+        self.renames = renames or {}
+        self.defaults = defaults or {}
+        self.rows = []
+        self._next = None
+
+    def add(self, **kw):
+        if self._next is None:
+            index = self.net[self.table].index
+            self._next = int(index.max()) + 1 if len(index) else 0
+        idx = self._next
+        self._next += 1
+        self.rows.append((idx, kw))
+        return idx
+
+    def flush(self):
+        rows, self.rows, self._next = self.rows, [], None
+        if not rows:
+            return
+        first_idx, first_kw = rows[0]
+        self.create_one(self.net, index=first_idx, **first_kw)
+        if self.after_first:
+            self.after_first(self.net)
+        rest = rows[1:]
+        groups = {}
+        for idx, kw in rest:
+            groups.setdefault(tuple(sorted(kw)), []).append((idx, kw))
+        later = []
+        for keys, group in groups.items():
+            args = {self.renames.get(k, k): [kw[k] for _, kw in group] for k in keys if k not in self.write_after}
+            self.create_many(self.net, index=[i for i, _ in group], **args)
+            later.extend((k, group) for k in keys if k in self.write_after)
+        df = self.net[self.table]
+        for col, group in later:
+            for idx, kw in group:
+                value = kw[col]
+                if value is None or (isinstance(value, float) and value != value):
+                    continue   # the single-row call leaves a missing value unset
+                df.at[idx, col] = value
+        for col, value in self.defaults.items():
+            if col not in df.columns:
+                continue
+            idx = [i for i, kw in rest if kw.get(col) is None
+                   or (isinstance(kw.get(col), float) and kw.get(col) != kw.get(col))]
+            if idx:
+                df.loc[idx, col] = value
+        if len(groups) > 1 or (groups and min(i for i, _ in rest) < first_idx):
+            df.sort_index(inplace=True)
+        if self.after_flush:
+            self.after_flush(self.net)
+
+
+def _electrisim_bus_batch(net):
+    return _ElectrisimRowBatch(net, 'bus', pp.create_bus,
+                               lambda n, index, **a: pp.create_buses(n, len(index), index=index, **a),
+                               defaults={'zone': None, 'geo': None})
+
+
+def _electrisim_line_batch(net):
+    return _ElectrisimRowBatch(net, 'line', pp.create_line_from_parameters, pp.create_lines_from_parameters,
+                               renames={'from_bus': 'from_buses', 'to_bus': 'to_buses'},
+                               defaults={'std_type': None, 'g0_us_per_km': 0.0})
+
+
+def _electrisim_trafo_batch(net):
+    """Two-winding transformers. The neutral earthing impedance (rn_ohm, xn_ohm) is written after
+    creation: the columns appear, at 0.0, right after the first transformer; non-zero values queued
+    with set_neutral() are written once the rows exist."""
+    pending = []
+
+    def add_columns(n):
+        for col in ('rn_ohm', 'xn_ohm'):
+            if col not in n.trafo.columns:
+                n.trafo[col] = 0.0
+
+    def write_values(n):
+        for idx, col, val in pending:
+            n.trafo.at[idx, col] = val
+        pending.clear()
+
+    batch = _ElectrisimRowBatch(net, 'trafo', pp.create_transformer_from_parameters,
+                                pp.create_transformers_from_parameters,
+                                renames={'hv_bus': 'hv_buses', 'lv_bus': 'lv_buses'},
+                                defaults={'std_type': None, 'tap_changer_type': None, 'tap_dependency_table': False,
+                                          'oltc': False},
+                                after_first=add_columns, after_flush=write_values,
+                                write_after=('vector_group', 'tap_changer_type', 'tap2_side', 'tap2_changer_type'))
+    batch.set_neutral = lambda idx, col, val: pending.append((idx, col, val))
+    return batch
+
+
+def _electrisim_load_batch(net):
+    return _ElectrisimRowBatch(net, 'load', pp.create_load, pp.create_loads, renames={'bus': 'buses'})
+
+
 def create_busbars(in_data, net):
     Busbars = {}
+    _bus_rows = _electrisim_bus_batch(net)
     # Store user-friendly names mapping for later use
     net.user_friendly_names = {}
     
@@ -5319,7 +5583,7 @@ def create_busbars(in_data, net):
                         bus_kw[vm_key] = v
                 except (TypeError, ValueError):
                     pass
-            bus_idx = pp.create_bus(net, **bus_kw)
+            bus_idx = _bus_rows.add(**bus_kw)
             Busbars[bus_name] = bus_idx
             # Diagram XML often stores the pandapower semantic name as userFriendlyName while `name`
             # stays as mxObjectId — duplicate the mapping so Switch payloads resolve either key.
@@ -5332,6 +5596,7 @@ def create_busbars(in_data, net):
     
     # DC buses keep their own map: in Busbars, a DC bus index read as an AC bus
     # put an AC element drawn on a DC bus on whichever AC bus had that index.
+    _bus_rows.flush()
     net.dc_buses = dict(DcBuses)
     
     # Store DC bus names in net object for later use (to distinguish DC vs AC buses)
@@ -6637,9 +6902,18 @@ def create_other_elements(in_data,net,x, Busbars):
     for name,value in Busbars.items():
         globals()[name] = value    
        
+    _line_rows = _electrisim_line_batch(net)
+    _load_rows = _electrisim_load_batch(net)
+    _trafo_rows = _electrisim_trafo_batch(net)
     for x in _ordered_keys:
         if not isinstance(in_data[x], dict) or not isinstance(in_data[x].get('typ'), str):
             continue
+        # Lines come first (see _creation_order_key); everything after them may read net.line.
+        if _line_rows.rows and not in_data[x]['typ'].startswith("Line"):
+            _line_rows.flush()
+        # Switches (last) check their transformer exists.
+        if _trafo_rows.rows and in_data[x]['typ'].startswith("Switch"):
+            _trafo_rows.flush()
         # Study settings ride in the same payload ("MotorStartingPandaPower
         # Parameters" matched the Motor branch below and failed on 'bus').
         if in_data[x]['typ'].endswith(' Parameters'):
@@ -6761,7 +7035,7 @@ def create_other_elements(in_data,net,x, Busbars):
                 line_params['max_loading_percent'] = _mlp_line
 
             # Call the function with the prepared parameters
-            line_idx = pp.create_line_from_parameters(net, **line_params)
+            line_idx = _line_rows.add(**line_params)
             LinesDict[in_data[x]['name']] = line_idx
             _ufn_ln = in_data[x].get('userFriendlyName')
             if _ufn_ln not in (None, '') and str(_ufn_ln) != str(in_data[x]['name']):
@@ -7116,6 +7390,7 @@ def create_other_elements(in_data,net,x, Busbars):
             #vk0_percent=in_data[x]['vk0_percent'], vkr0_percent=in_data[x]['vkr0_percent'], mag0_percent=in_data[x]['mag0_percent'], si0_hv_partial=in_data[x]['si0_hv_partial'],
         _typ = in_data[x].get('typ') or ''
         if _typ.startswith("Grounding Transformer"):
+            _trafo_rows.flush()   # it creates a transformer of its own
             _electrisim_build_grounding_transformer(net, in_data[x], Busbars, TrafoDict, in_data)
             continue
         if (_typ.startswith("Transformer") or _typ.startswith("Two Winding Transformer")) and not _typ.startswith("Three Winding Transformer"):
@@ -7232,13 +7507,11 @@ def create_other_elements(in_data,net,x, Busbars):
             if _mlp_t2 is not None:
                 transformer_params['max_loading_percent'] = _mlp_t2
 
-            trafo_idx = pp.create_transformer_from_parameters(net, **transformer_params)
+            trafo_idx = _trafo_rows.add(**transformer_params)
             for _ngr_col in ('rn_ohm', 'xn_ohm'):
-                if _ngr_col not in net.trafo.columns:
-                    net.trafo[_ngr_col] = 0.0
                 _ngr_val = safe_float(in_data[x].get(_ngr_col))
                 if _ngr_val is not None and _ngr_val != 0.0:
-                    net.trafo.at[trafo_idx, _ngr_col] = _ngr_val
+                    _trafo_rows.set_neutral(trafo_idx, _ngr_col, _ngr_val)
             TrafoDict[in_data[x]['name']] = trafo_idx
             _ufn_tr = in_data[x].get('userFriendlyName')
             if _ufn_tr not in (None, '') and str(_ufn_tr) != str(in_data[x]['name']):
@@ -7259,7 +7532,7 @@ def create_other_elements(in_data,net,x, Busbars):
                 vm_lo = 0.99 if vm_lo is None else float(vm_lo)
                 vm_hi = 1.01 if vm_hi is None else float(vm_hi)
                 control_side = in_data[x].get('control_side', 'lv')  # Default to 'lv' if not specified
-                trafo_idx = int(net.trafo.index[-1])
+                trafo_idx = int(trafo_idx)
                 if not hasattr(net, 'trafo_discrete_tap_controllers'):
                     net.trafo_discrete_tap_controllers = []
                 net.trafo_discrete_tap_controllers.append((trafo_idx, control_side, vm_lo, vm_hi))
@@ -7541,7 +7814,7 @@ def create_other_elements(in_data,net,x, Busbars):
             if not load_ctrl:
                 for _lk in ('min_p_mw', 'max_p_mw', 'min_q_mvar', 'max_q_mvar'):
                     _load_opf.pop(_lk, None)
-            pp.create_load(net, bus=bus_idx, name=in_data[x]['name'], id=in_data[x]['id'], p_mw=safe_float(in_data[x]['p_mw']),q_mvar=safe_float(in_data[x]['q_mvar']),const_z_percent=safe_float(in_data[x]['const_z_percent']),const_i_percent=safe_float(in_data[x]['const_i_percent']), sn_mva=safe_float(in_data[x]['sn_mva']),scaling=safe_float(in_data[x].get('scaling'), 1.0),type=in_data[x]['type'], in_service=in_service,
+            _load_rows.add(bus=bus_idx, name=in_data[x]['name'], id=in_data[x]['id'], p_mw=safe_float(in_data[x]['p_mw']),q_mvar=safe_float(in_data[x]['q_mvar']),const_z_percent=safe_float(in_data[x]['const_z_percent']),const_i_percent=safe_float(in_data[x]['const_i_percent']), sn_mva=safe_float(in_data[x]['sn_mva']),scaling=safe_float(in_data[x].get('scaling'), 1.0),type=in_data[x]['type'], in_service=in_service,
                            **_load_opf)
             
             # Store user-friendly name for load
@@ -8254,6 +8527,9 @@ def create_other_elements(in_data,net,x, Busbars):
                 net.user_friendly_names = {}
             net.user_friendly_names[dcline_name] = element_name
 
+    _line_rows.flush()
+    _load_rows.flush()
+    _trafo_rows.flush()
     _electrisim_grounding_follow_breakers(net)
     _electrisim_build_dc_dc_converters(net)
     _electrisim_build_ssts(net, Busbars)
@@ -10797,6 +11073,7 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                 
                 
                 #Bus
+                _flow_idx = _electrisim_build_bus_flow_index(net)
                 for index, row in net.res_bus.iterrows():
                     if _electrisim_is_aux(net.bus, index) or _electrisim_is_grounding(net.bus, index):
                         continue   # a DC/DC converter's auxiliary AC bus; a grounding transformer's delta
@@ -10815,8 +11092,8 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                         q_p = 0.0
                     if math.isnan(q_p) or math.isinf(q_p):
                         q_p = 0.0
-                    p_br, q_br = _electrisim_bus_branch_p_q_sum(net, index)
-                    p_nodal, q_nodal = _electrisim_bus_nodal_p_q_sum(net, index)
+                    p_br, q_br = _electrisim_bus_branch_p_q_sum(net, index, _flow_idx)
+                    p_nodal, q_nodal = _electrisim_bus_nodal_p_q_sum(net, index, _flow_idx)
                     denom_pf_nodal = math.sqrt(math.pow(p_nodal, 2) + math.pow(q_nodal, 2))
                     if denom_pf_nodal != 0 and not math.isnan(denom_pf_nodal):
                         pf_nodal = p_nodal / denom_pf_nodal
@@ -16745,6 +17022,7 @@ def _rpc_serialize_solved_net(net):
         result = {}
 
         busbar_list = []
+        _flow_idx = _electrisim_build_bus_flow_index(net)
         for index, row in net.res_bus.iterrows():
             p_mw = float(row['p_mw'])
             q_mvar = float(row['q_mvar'])
@@ -16753,8 +17031,8 @@ def _rpc_serialize_solved_net(net):
             q_p = (q_mvar / p_mw) if p_mw != 0 and not math.isnan(p_mw) else 0.0
             if math.isnan(q_p) or math.isinf(q_p):
                 q_p = 0.0
-            p_br, q_br = _electrisim_bus_branch_p_q_sum(net, index)
-            p_nodal, q_nodal = _electrisim_bus_nodal_p_q_sum(net, index)
+            p_br, q_br = _electrisim_bus_branch_p_q_sum(net, index, _flow_idx)
+            p_nodal, q_nodal = _electrisim_bus_nodal_p_q_sum(net, index, _flow_idx)
             denom_pf_nodal = math.sqrt(p_nodal ** 2 + q_nodal ** 2)
             pf_nodal = (p_nodal / denom_pf_nodal) if denom_pf_nodal > 0 and not math.isnan(denom_pf_nodal) else 0.0
             q_p_nodal = (q_nodal / p_nodal) if p_nodal != 0 and not math.isnan(p_nodal) else 0.0
