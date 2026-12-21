@@ -14,6 +14,9 @@ import pandapower as pp
 from pandapower_electrisim import (
     _electrisim_bus_nodal_p_q_sum,
     _electrisim_bus_branch_terminal_count,
+    _electrisim_bus_linked_aux_buses,
+    _electrisim_bus_has_slack,
+    _electrisim_build_bus_flow_index,
 )
 
 
@@ -142,6 +145,51 @@ def test_transit_hub_with_small_shunt_not_doubled():
         raise AssertionError(f'transit hub double-counted shunt + through-power: {p_mid}')
 
 
+def _grid_behind_switch(closed=True, grid_in_service=True):
+    """Diagram bus -> bus-bus switch -> aux bus holding the external grid."""
+    net = pp.create_empty_network()
+    b_main = pp.create_bus(net, vn_kv=20.0, name='main', id='main')
+    b_aux = pp.create_bus(net, vn_kv=20.0, name='_electrisim_aux_eg', id='aux_eg')
+    b_other = pp.create_bus(net, vn_kv=20.0, name='other', id='other')
+    pp.create_switch(net, bus=b_main, element=b_aux, et='b', closed=closed, name='sw_eg')
+    pp.create_ext_grid(net, bus=b_aux, vm_pu=1.0, name='EG', in_service=grid_in_service)
+    pp.create_gen(net, bus=b_other, p_mw=0.0, vm_pu=1.0, slack=True, name='G')
+    pp.create_line_from_parameters(
+        net, from_bus=b_main, to_bus=b_other, length_km=1.0,
+        r_ohm_per_km=0.05, x_ohm_per_km=0.1, c_nf_per_km=0, max_i_ka=1.0,
+    )
+    pp.create_load(net, bus=b_main, p_mw=1.0, q_mvar=0.0)
+    pp.runpp(net)
+    return net, b_main, b_aux
+
+
+def _check_both_paths(net, bus, linked, slack, what):
+    index = _electrisim_build_bus_flow_index(net)
+    for label, idx in (('scan', None), ('index', index)):
+        got = _electrisim_bus_linked_aux_buses(net, bus, idx)
+        if sorted(got) != sorted(linked):
+            raise AssertionError(f'{what} ({label}): linked aux buses {got}, expected {linked}')
+        got_slack = _electrisim_bus_has_slack(net, bus, idx)
+        if got_slack != slack:
+            raise AssertionError(f'{what} ({label}): has slack {got_slack}, expected {slack}')
+
+
+def test_closed_switch_links_aux_bus():
+    net, b_main, b_aux = _grid_behind_switch(closed=True)
+    _check_both_paths(net, b_main, [b_aux], True, 'closed switch')
+
+
+def test_open_switch_does_not_link_aux_bus():
+    """pandapower stores closed as numpy.bool_, which ``is False`` missed: open counted as closed."""
+    net, b_main, _ = _grid_behind_switch(closed=False)
+    _check_both_paths(net, b_main, [], False, 'open switch')
+
+
+def test_out_of_service_grid_is_not_slack():
+    net, b_main, b_aux = _grid_behind_switch(closed=True, grid_in_service=False)
+    _check_both_paths(net, b_main, [b_aux], False, 'out-of-service grid')
+
+
 if __name__ == '__main__':
     tests = [
         test_junction_two_bess_discharging_not_doubled,
@@ -151,6 +199,9 @@ if __name__ == '__main__':
         test_charging_sign,
         test_passthrough_shows_through_power,
         test_transit_hub_with_small_shunt_not_doubled,
+        test_closed_switch_links_aux_bus,
+        test_open_switch_does_not_link_aux_bus,
+        test_out_of_service_grid_is_not_slack,
     ]
     for fn in tests:
         fn()

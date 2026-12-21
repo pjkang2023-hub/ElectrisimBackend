@@ -543,6 +543,25 @@ def _electrisim_switch_res_for_output(net, sw_idx, row):
         return _fin(i_ka), _fin(p_from), _fin(q_from), _fin(p_to), _fin(q_to), _fin(loading)
 
 
+def _electrisim_flag_off(value):
+    """True when a pandapower flag (closed, in_service) is off.
+
+    Table values are numpy.bool_, which ``is False`` never matches, so an open switch or an
+    out-of-service grid used to count as closed / in service. A missing value (None, NaN)
+    counts as on, as before.
+    """
+    if value is None:
+        return False
+    if isinstance(value, (bool, np.bool_)):
+        return not bool(value)
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        try:
+            return float(value) == 0.0
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 def _electrisim_build_bus_flow_index(net):
     """
     One pass over the solved net's branch, switch and slack tables, so the per-bus
@@ -618,8 +637,7 @@ def _electrisim_build_bus_flow_index(net):
         sw = getattr(net, 'switch', None)
         if sw is not None and not sw.empty:
             et = _col(sw, 'et')
-            # Raw column values (numpy scalars, as ``.loc`` gives them), so the
-            # closed / in-service tests below behave exactly like the full scan.
+            # Raw column values (numpy scalars, as ``.loc`` gives them).
             closed_c = dict(zip(sw.index, sw['closed'].values)) if 'closed' in sw.columns else None
             ins_c = dict(zip(sw.index, sw['in_service'].values)) if 'in_service' in sw.columns else None
             bus_c = sw['bus'].to_dict()
@@ -635,10 +653,10 @@ def _electrisim_build_bus_flow_index(net):
                 if str(et.get(i, '') if et is not None else '') != 'b':
                     continue
                 closed = closed_c[i] if closed_c is not None else True
-                if closed is False or (isinstance(closed, (int, float)) and float(closed) == 0):
+                if _electrisim_flag_off(closed):
                     continue
                 ins = ins_c[i] if ins_c is not None else True
-                if ins is False or (isinstance(ins, (int, float)) and float(ins) == 0):
+                if _electrisim_flag_off(ins):
                     continue
                 a = int(bus_c[i])
                 b = int(elm_c[i])
@@ -658,7 +676,7 @@ def _electrisim_build_bus_flow_index(net):
             for i in eg.index:
                 b = int(eg.at[i, 'bus'])
                 ins = eg.at[i, 'in_service'] if 'in_service' in eg.columns else True
-                if ins is False or (isinstance(ins, (int, float)) and float(ins) == 0):
+                if _electrisim_flag_off(ins):
                     continue
                 slack.add(b)
         g = getattr(net, 'gen', None)
@@ -668,7 +686,7 @@ def _electrisim_build_bus_flow_index(net):
                     continue
                 b = int(g.at[i, 'bus'])
                 ins = g.at[i, 'in_service'] if 'in_service' in g.columns else True
-                if ins is False or (isinstance(ins, (int, float)) and float(ins) == 0):
+                if _electrisim_flag_off(ins):
                     continue
                 slack.add(b)
         idx['slack'] = slack
@@ -820,10 +838,10 @@ def _electrisim_bus_linked_aux_buses(net, bus_idx, flow_index=None):
             if str(sw.get('et', '')) != 'b':
                 continue
             closed = sw['closed'] if 'closed' in sw.index else True
-            if closed is False or (isinstance(closed, (int, float)) and float(closed) == 0):
+            if _electrisim_flag_off(closed):
                 continue
             in_service = sw['in_service'] if 'in_service' in sw.index else True
-            if in_service is False or (isinstance(in_service, (int, float)) and float(in_service) == 0):
+            if _electrisim_flag_off(in_service):
                 continue
             bus_a = int(sw['bus'])
             bus_b = int(sw['element'])
@@ -888,7 +906,7 @@ def _electrisim_bus_has_slack(net, bus_idx, flow_index=None):
                 if int(net.ext_grid.at[i, 'bus']) not in buses:
                     continue
                 ins = net.ext_grid.at[i, 'in_service'] if 'in_service' in net.ext_grid.columns else True
-                if ins is False or (isinstance(ins, (int, float)) and float(ins) == 0):
+                if _electrisim_flag_off(ins):
                     continue
                 return True
         if hasattr(net, 'gen') and net.gen is not None and not net.gen.empty and 'slack' in net.gen.columns:
@@ -898,7 +916,7 @@ def _electrisim_bus_has_slack(net, bus_idx, flow_index=None):
                 if int(net.gen.at[i, 'bus']) not in buses:
                     continue
                 ins = net.gen.at[i, 'in_service'] if 'in_service' in net.gen.columns else True
-                if ins is False or (isinstance(ins, (int, float)) and float(ins) == 0):
+                if _electrisim_flag_off(ins):
                     continue
                 return True
     except Exception:
