@@ -118,7 +118,7 @@ CORS(app,
      methods=['GET', 'POST', 'OPTIONS'],
      allow_headers=['Content-Type', 'Accept', 'Accept-Encoding',
                     'Access-Control-Allow-Credentials'],
-     expose_headers=['X-Electrisim-State', 'X-Electrisim-Envelope', 'X-Electrisim-Envelope-Why'],
+     expose_headers=['X-Electrisim-State', 'X-Electrisim-State-Missing', 'X-Electrisim-Envelope', 'X-Electrisim-Envelope-Why'],
      supports_credentials=True)
 
 electrisim_ops.install(app)
@@ -146,6 +146,10 @@ def add_noindex_header(response):
     state_id = getattr(g, 'mgtwin_state_id', None)
     if state_id:
         response.headers['X-Electrisim-State'] = str(state_id)
+        # names the state acts on that the drawing does not have: those parts of the state were not applied
+        missing = getattr(g, 'mgtwin_missing', None)
+        if missing:
+            response.headers['X-Electrisim-State-Missing'] = ', '.join(missing).encode('ascii', 'replace').decode('ascii')[:900]
     # The twin's validity envelope on that study (mgtwin_check.study_label): inside / provisional / outside, why.
     label = getattr(g, 'mgtwin_label', None)
     if label:
@@ -194,6 +198,8 @@ def simulation():
             from mgtwin_site_io import apply_state
             try:
                 site, state_id = state_request['site'], state_request['state_id']
+                from mgtwin_site_io import state_names_missing
+                g.mgtwin_missing = state_names_missing(in_data, site, state_id)
                 in_data = apply_state(in_data, site, state_id)
             except (KeyError, TypeError, StopIteration) as e:
                 return jsonify({'error': True, 'message': f"Operating state not applied: mgtwin_state needs a 'site' "

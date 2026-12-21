@@ -95,3 +95,15 @@ def test_each_study_reads_its_question():
     }
     got = {ph: [t for t in typs if phenomenon_for(f'{t} Parameters') != ph] for ph, typs in expect.items()}
     assert all(not wrong for wrong in got.values()), got
+
+
+def test_branches_on_their_own_voltage_level_are_one_note(client):
+    """A drawn network with two voltage levels has each cable per-unit on its own level: mgtwin's units gate would warn
+    about every one, so Check Design folds those warnings into one note and leaves the counts to real findings."""
+    payload = _json('reference_radial.diagram_payload.json')
+    r = client.post('/mgtwin/check', data=json.dumps({'diagram': payload}), content_type='application/json')
+    out = r.get_json()
+    assert r.status_code == 200
+    assert not [f for f in out['findings'] if f['message'].startswith('pu impedance refers to')]
+    assert len(out['notes']) == 1 and 'own voltage level' in out['notes'][0] and '20 kV' in out['notes'][0]
+    assert out['counts']['warn'] == sum(1 for f in out['findings'] if f['severity'] == 'warn')
