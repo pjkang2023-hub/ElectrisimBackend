@@ -128,6 +128,30 @@ def _at_q_limit(n):
 LOWER_GEN = 'PV curve lower branch'
 
 
+def _voltage_controlled_buses(net):
+    """Buses whose voltage an in-service generator, external grid, SSC or VSC sets, with every bus
+    joined to one by a closed bus-bus switch (pandapower merges those into one bus)."""
+    held = set()
+    for table in ('gen', 'ext_grid', 'ssc', 'vsc'):
+        df = getattr(net, table, None)
+        if df is None or not len(df) or 'bus' not in df.columns:
+            continue
+        on = df['in_service'] if 'in_service' in df.columns else [True] * len(df)
+        held |= {int(b) for b, ok in zip(df['bus'], on) if bool(ok)}
+    sw = getattr(net, 'switch', None)
+    if sw is not None and len(sw):
+        ties = sw[(sw['et'] == 'b') & (sw['closed'].astype(bool))]
+        pairs = [(int(a), int(b)) for a, b in zip(ties['bus'], ties['element'])]
+        grown = True
+        while grown:
+            grown = False
+            for a, b in pairs:
+                if (a in held) != (b in held):
+                    held |= {a, b}
+                    grown = True
+    return held
+
+
 def _lower_branch(nose, lam_nose, base, bus, shown, params, p_total, voltages):
     """
     Past the nose: the weakest bus held at each voltage below the nose's by a generator of no power, and
@@ -250,10 +274,18 @@ def pv_curve(net, params):
     nose_v = voltages(last)
     weakest = min(nose_v, key=lambda b: nose_v[b])
     lower = None
-    if bound is not None and str(params.get('lower_branch') or 'true').strip().lower() not in ('false', '0', 'no', 'off'):
-        low_points, why = _lower_branch(last, lam, base, weakest, shown, params, p_total, voltages)
+    # The lower branch holds a bus with a generator of its own; a bus whose voltage another element
+    # already sets (a generator at its Q limit is often the weakest at the nose) cannot take a second
+    # set point, so the weakest bus nothing holds is traced.
+    held = _voltage_controlled_buses(last)
+    free = [b for b in nose_v if b not in held]
+    lower_bus = min(free, key=lambda b: nose_v[b]) if free else None
+    if bound is not None and lower_bus is None:
+        warnings.append('No lower branch: every bus shown has its voltage set by a generator or grid.')
+    if bound is not None and lower_bus is not None and str(params.get('lower_branch') or 'true').strip().lower() not in ('false', '0', 'no', 'off'):
+        low_points, why = _lower_branch(last, lam, base, lower_bus, shown, params, p_total, voltages)
         lower = {'lambda': [round(x[0], 5) for x in low_points], 'p_total_mw': [round(x[1], 4) for x in low_points],
-                 'buses': [{'name': names[b], 'vm_pu': [round(x[2][b], 5) for x in low_points]} for b in shown], 'stopped': why}
+                 'buses': [{'name': names[b], 'vm_pu': [round(x[2][b], 5) for x in low_points]} for b in shown], 'stopped': why, 'held_bus': names[lower_bus]}
     return {'error': False, 'lower_branch': lower, 'q_limited': sorted(limited.values(), key=lambda x: x['lambda']), 'lambda': [round(p[0], 5) for p in points], 'p_total_mw': [round(p[1], 4) for p in points],
             'buses': [{'name': names[b], 'vm_pu': [round(p[2][b], 5) for p in points]} for b in shown],
             'nose': None if bound is None else {'lambda': round(lam, 5), 'p_total_mw': round(p_total(last), 4), 'margin_mw': round(p_total(last) - p0, 4),
