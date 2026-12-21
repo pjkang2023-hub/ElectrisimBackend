@@ -24,7 +24,10 @@ async def call(backend, bridge, name, args=None):
 async def test_tools_and_their_hints(backend, bridge):
     async with Client(create_server(backend=backend, bridge=bridge)) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
-    assert set(tools) == {'get_spec_format', 'check_network', 'draw_diagram', 'bridge_status'}
+    assert set(tools) == {'get_spec_format', 'check_network', 'draw_diagram', 'bridge_status',
+                          'read_diagram', 'edit_diagram'}
+    assert tools['read_diagram'].annotations.read_only_hint is True
+    assert tools['edit_diagram'].annotations.read_only_hint is False
     # Only drawing changes anything, and it never destroys existing work.
     assert tools['draw_diagram'].annotations.read_only_hint is False
     assert tools['draw_diagram'].annotations.destructive_hint is False
@@ -161,3 +164,43 @@ async def test_bridge_status_names_both_ends(backend, bridge):
     assert data['running'] is True
     assert data['backend_url'] == 'http://fake-backend'
     assert data['frontend_url'] == 'http://127.0.0.1:5501'
+
+
+async def test_read_diagram_returns_what_the_page_read(backend, bridge):
+    with FakePage(bridge) as page:
+        result = await call(backend, bridge, 'read_diagram', {'element_type': 'Bus'})
+    assert not result.is_error, text_of(result)
+    assert result.structured_content['counts'] == {'Bus': 2}
+    assert page.ops[0]['kind'] == 'read' and page.ops[0]['args']['element_type'] == 'Bus'
+
+
+async def test_edit_diagram_sends_the_ops_in_order(backend, bridge):
+    ops = [{'op': 'add', 'type': 'Load', 'connect_to': '12', 'ref': 'L1'},
+           {'op': 'set', 'id': 'L1', 'params': {'p_mw': '0.4'}}]
+    done = {'ok': True, 'content': {'applied': 2, 'created': {'L1': '99'}, 'changed': ['99', '12']}}
+    with FakePage(bridge, op_outcome=done) as page:
+        result = await call(backend, bridge, 'edit_diagram', {'ops': ops})
+    assert not result.is_error, text_of(result)
+    assert result.structured_content['created'] == {'L1': '99'}
+    assert page.ops[0]['args']['ops'] == ops
+
+
+async def test_edit_failure_on_the_page_is_an_error(backend, bridge):
+    fail = {'ok': False, 'error': 'op 2 (connect): cannot connect. Nothing was changed.'}
+    with FakePage(bridge, op_outcome=fail):
+        result = await call(backend, bridge, 'edit_diagram', {'ops': [{'op': 'delete', 'id': '3'}]})
+    assert result.is_error and 'Nothing was changed' in text_of(result)
+
+
+async def test_bad_op_is_refused_before_the_page_sees_it(backend, bridge):
+    with FakePage(bridge) as page:
+        result = await call(backend, bridge, 'edit_diagram', {'ops': [{'op': 'rename', 'id': '3'}]})
+    assert result.is_error and 'must be set, move, connect, delete or add' in text_of(result)
+    assert page.ops == []
+
+
+async def test_edit_without_a_page_is_withdrawn_not_queued(backend, bridge):
+    result = await call(backend, bridge, 'edit_diagram',
+                        {'ops': [{'op': 'delete', 'id': '3'}], 'wait_seconds': 1})
+    assert result.is_error and 'Nothing was changed' in text_of(result)
+    assert bridge.status()['pending'] == []

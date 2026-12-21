@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """The local bridge: job hand-off, and the guards that keep other pages out."""
 
-from _support import PAGE_ORIGIN, request
+from _support import MODEL, PAGE_ORIGIN, request
 
 from electrisim_mcp.bridge import Bridge
 
@@ -12,7 +12,7 @@ def test_a_job_is_handed_over_once(bridge):
 
     status, _, body = request(bridge, 'GET', '/next')
     assert status == 200
-    assert body == {'id': job.id, 'model': '{"m": 1}', 'layout': 'radial', 'title': 'Plant'}
+    assert body == {'id': job.id, 'kind': 'draw', 'model': '{"m": 1}', 'layout': 'radial', 'title': 'Plant'}
     assert job.status == 'delivered'
     # Not offered a second time, even before it is acknowledged.
     assert request(bridge, 'GET', '/next')[0] == 204
@@ -129,7 +129,7 @@ def test_preflight_allows_the_page_to_post(bridge):
 
 
 def test_oversized_ack_is_refused(bridge):
-    status, _, _ = request(bridge, 'POST', '/ack', body=b'{' + b' ' * 70000 + b'}')
+    status, _, _ = request(bridge, 'POST', '/ack', body=b'{' + b' ' * (4 * 1024 * 1024 + 10) + b'}')
     assert status == 413
 
 
@@ -143,3 +143,47 @@ def test_second_bridge_on_a_taken_port_reports_why(bridge):
     assert other.start() is False
     assert 'Another Electrisim MCP server is probably running' in other.start_error
     assert other.running is False
+
+
+def test_a_read_is_offered_with_its_kind_and_args(bridge):
+    job = bridge.submit_op('read', {'element_type': 'Bus'})
+    status, _, body = request(bridge, 'GET', '/next')
+    assert status == 200
+    assert body == {'id': job.id, 'kind': 'read', 'args': {'element_type': 'Bus'}}
+    request(bridge, 'POST', '/ack', {'id': job.id, 'ok': True, 'content': {'counts': {'Bus': 3}}})
+    assert job.status == 'done' and job.result['content'] == {'counts': {'Bus': 3}}
+
+
+def test_a_failed_edit_keeps_the_page_error(bridge):
+    job = bridge.submit_op('edit', {'ops': []})
+    request(bridge, 'GET', '/next')
+    request(bridge, 'POST', '/ack', {'id': job.id, 'ok': False, 'error': 'op 1 (set): no element'})
+    assert job.status == 'failed' and job.result['error'] == 'op 1 (set): no element'
+
+
+def test_a_new_drawing_does_not_supersede_a_waiting_edit(bridge):
+    edit = bridge.submit_op('edit', {'ops': [{'op': 'delete', 'id': '7'}]})
+    bridge.submit(MODEL, 'auto', 'Design')
+    assert edit.status == 'pending'
+    assert request(bridge, 'GET', '/next')[2]['id'] == edit.id
+
+
+def test_a_cancelled_edit_is_never_offered(bridge):
+    edit = bridge.submit_op('edit', {'ops': [{'op': 'delete', 'id': '7'}]})
+    assert bridge.cancel(edit)
+    assert request(bridge, 'GET', '/next')[0] == 204
+    assert edit.status == 'cancelled'
+
+
+def test_a_delivered_job_cannot_be_cancelled(bridge):
+    read = bridge.submit_op('read', {})
+    request(bridge, 'GET', '/next')
+    assert not bridge.cancel(read)
+
+
+def test_a_large_read_fits_in_an_ack(bridge):
+    job = bridge.submit_op('read', {})
+    request(bridge, 'GET', '/next')
+    big = {'elements': [{'id': str(i), 'params': {'p': 'x' * 900}} for i in range(1500)]}
+    assert request(bridge, 'POST', '/ack', {'id': job.id, 'ok': True, 'content': big})[0] == 200
+    assert len(job.result['content']['elements']) == 1500

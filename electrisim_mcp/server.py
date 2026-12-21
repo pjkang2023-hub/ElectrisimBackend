@@ -53,9 +53,25 @@ touching the diagram; draw_diagram puts it on the Electrisim canvas. Drawing add
 to what is already there, so draw a design once it is settled rather than after
 every edit. Elements refer to each other by id, and results come back under the
 same ids.
+
+read_diagram shows what is on the open diagram: each element's cell id, type,
+name, centre position, main parameters and connections. edit_diagram changes it
+by those ids - parameters, moves, wires, deletions and new elements - as one
+undoable step; if any operation fails, nothing changes. Read before editing:
+cell ids are not the spec ids.
 """
 
 Layout = Literal['auto', 'transmission', 'radial']
+
+EDIT_OPS_DOC = """\
+Each op is an object; they run in order as one undo step:
+  {"op": "set", "id": ID, "params": {"name": "...", "p_mw": "0.5"}}   parameters, as read_diagram shows them
+  {"op": "move", "id": ID, "x": X, "y": Y}        new centre (or "dx"/"dy"); snapped to 10
+  {"op": "connect", "a": ID, "b": ID}             wire two elements; bus to bus makes a Line
+  {"op": "delete", "id": ID}                      with its wires
+  {"op": "add", "type": "Load", "connect_to": BUS_ID, "params": {...}, "ref": "L1"}
+                                                  place a palette element (x/y, or below connect_to)
+ID is a cell id from read_diagram, or the ref of an element added earlier in the call."""
 
 
 def _origins():
@@ -206,6 +222,77 @@ def create_server(backend=None, bridge=None):
         if result.get('console_errors'):
             out['console_errors'] = result['console_errors']
         return out
+
+    def run_on_page(kind, args, wait_seconds):
+        if not bridge.running:
+            raise ToolError(f'The local bridge is not running: {bridge.start_error}')
+        job = bridge.submit_op(kind, args)
+        if not job.wait(max(1.0, min(float(wait_seconds), 120.0))):
+            if bridge.cancel(job):
+                status = bridge.status()
+                where = _frontend_url()
+                if not status['page_connected']:
+                    hint = f'No Electrisim page is connected. Open {where} and open a diagram.'
+                elif status['diagram_open'] is False:
+                    hint = 'Electrisim is open but no diagram is in view. Open one, or switch to its tab.'
+                else:
+                    hint = 'The page did not pick the request up in time.'
+                raise ToolError(f'Nothing was {"read" if kind == "read" else "changed"}: {hint}')
+            raise ToolError('The page took the request but has not answered yet; '
+                            'call read_diagram to see whether it was applied.')
+        result = job.result or {}
+        if job.status != 'done':
+            raise ToolError(result.get('error') or f'The request was {job.status}.')
+        content = result.get('content')
+        out = content if isinstance(content, dict) else {'content': content}
+        if result.get('file') and 'file' not in out:
+            out['file'] = result['file']
+        return out
+
+    @server.tool(
+        title='Read diagram',
+        description='What is on the open Electrisim diagram: for each element its cell id, '
+                    'type, name, centre position (x, y), size, main parameters and what it '
+                    'connects to (with the wire id), plus counts by type and the current '
+                    'selection. Filter with element_type (e.g. "Bus", "Load") or ids; '
+                    'all_params lists every parameter; include_results adds the result boxes; '
+                    'include_types lists the element types edit_diagram can add. At most 400 '
+                    'elements are listed.',
+        annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True,
+                                    open_world_hint=False),
+    )
+    def read_diagram(
+        element_type: str | None = None,
+        ids: list[str] | None = None,
+        all_params: bool = False,
+        include_results: bool = False,
+        include_types: bool = False,
+        wait_seconds: float = 15.0,
+    ) -> dict[str, Any]:
+        args = {'element_type': element_type, 'ids': ids or [], 'all_params': all_params,
+                'include_results': include_results, 'include_types': include_types}
+        return run_on_page('read', args, wait_seconds)
+
+    @server.tool(
+        title='Edit diagram',
+        description='Change the open Electrisim diagram by cell id (from read_diagram): set '
+                    'parameters, move, connect, delete or add elements. All ops apply as one '
+                    'step the user can undo with Ctrl+Z; if any op fails, none is applied and '
+                    'the error says which. Study results on the diagram are not rerun.\n'
+                    + EDIT_OPS_DOC,
+        annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
+                                    idempotent_hint=False, open_world_hint=False),
+    )
+    def edit_diagram(ops: list[dict[str, Any]], wait_seconds: float = 30.0) -> dict[str, Any]:
+        if not ops:
+            raise ToolError('Give at least one op.\n' + EDIT_OPS_DOC)
+        problems = []
+        for i, op in enumerate(ops, 1):
+            if not isinstance(op, dict) or op.get('op') not in ('set', 'move', 'connect', 'delete', 'add'):
+                problems.append(f'op {i}: "op" must be set, move, connect, delete or add')
+        if problems:
+            raise ToolError('\n'.join(problems) + '\n' + EDIT_OPS_DOC)
+        return run_on_page('edit', {'ops': ops}, wait_seconds)
 
     @server.tool(
         title='Bridge status',
