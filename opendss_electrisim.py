@@ -272,13 +272,46 @@ def _opendss_grid_behind_impedance(data):
         grid['bus'] = source
 
 
-def _opendss_electrisim_load_flow(in_data, frequency):
-    """Electrisim's own (pandapower) load flow of the diagram, its grid as OpenDSS has it, as its JSON result."""
+def _opendss_electrisim_load_flow(in_data, frequency, return_net=False, grid_behind_impedance=True):
+    """
+    Electrisim's own (pandapower) load flow of the diagram as its JSON result: by default with its
+    grid as OpenDSS has it (a source behind its impedance), else as pandapower's slack bus.
+    """
     import copy
     import pandapower as pp
     import pandapower_electrisim as pe
     data = copy.deepcopy(in_data)
-    _opendss_grid_behind_impedance(data)
+    if grid_behind_impedance:
+        _opendss_grid_behind_impedance(data)
+    bus_kv = {e.get('name'): e.get('vn_kv') for e in data.values()
+              if isinstance(e, dict) and str(e.get('typ', '')).startswith('Bus')}
+
+    def kv_of(bus):
+        try:
+            return float(bus_kv.get(bus))
+        except (TypeError, ValueError):
+            return 0.0
+
+    for elem in data.values():
+        # The OpenDSS request names a two-winding transformer's terminals busFrom / busTo, in
+        # either order (create_transformer_element takes the higher-voltage bus as HV);
+        # pandapower wants hv_bus / lv_bus.
+        if (isinstance(elem, dict) and str(elem.get('typ', '')).startswith(('Transformer', 'Two Winding'))
+                and not elem.get('hv_bus') and not elem.get('lv_bus')):
+            a, b = elem.get('busFrom'), elem.get('busTo')
+            elem['hv_bus'], elem['lv_bus'] = (a, b) if kv_of(a) >= kv_of(b) else (b, a)
+        # The OpenDSS dialogs leave these empty and the server drops empty fields; pandapower's
+        # load builder reads them by key.
+        if isinstance(elem, dict) and str(elem.get('typ', '')).startswith('Load'):
+            for field, default in (('sn_mva', 0), ('const_z_percent', 0), ('const_i_percent', 0),
+                                   ('type', 'wye'), ('q_mvar', 0)):
+                if elem.get(field) in (None, ''):
+                    elem[field] = default
+        if isinstance(elem, dict) and str(elem.get('typ', '')).startswith('Capacitor'):
+            if elem.get('loss_factor') in (None, ''):
+                elem['loss_factor'] = 0
+            if elem.get('vn_kv') in (None, ''):
+                elem['vn_kv'] = bus_kv.get(elem.get('bus'))
     key = next((k for k, v in data.items()
                 if isinstance(v, dict) and 'Parameters' in str(v.get('typ', ''))), '0')
     data[key] = {'typ': 'PowerFlowPandaPower Parameters', 'frequency': frequency, 'algorithm': 'nr',
@@ -290,7 +323,314 @@ def _opendss_electrisim_load_flow(in_data, frequency):
     out = json.loads(out) if isinstance(out, str) else out
     if not isinstance(out, dict) or out.get('error'):
         raise RuntimeError(out.get('error') if isinstance(out, dict) else 'no result')
+    if return_net:
+        return out, net
     return out
+
+
+def _opendss_angle_frame(dss_mod, execute_dss_command=None):
+    """
+    Each bus's phase shift from the circuit's source in OpenDSS, from its connections: 0 across a
+    line or any other two-bus element, and across a transformer whose windings mix delta and
+    wye the LV winding lags the HV one by 30 degrees (OpenDSS's ANSI default) or leads it with
+    LeadLag=Lead (winding 1 is HV when the kV are equal). {bus name (lower): degrees}. (A no-load
+    solve gave the same where it converged; on IEEE 145 and 300 it did not.)
+    """
+    import collections
+    adj = collections.defaultdict(list)
+
+    def bus_of(ref):
+        return str(ref).split('.')[0].lower()
+
+    for full in dss_mod.Circuit.AllElementNames() or []:
+        cls = full.split('.')[0].lower()
+        if cls in ('vsource', 'isource', 'load', 'generator', 'pvsystem', 'storage', 'monitor', 'energymeter',
+                   'capcontrol', 'regcontrol', 'invcontrol', 'fault'):
+            continue
+        dss_mod.Circuit.SetActiveElement(full)
+        if not dss_mod.CktElement.Enabled():
+            continue
+        buses = [bus_of(x) for x in dss_mod.CktElement.BusNames() or []]
+        if cls == 'transformer':
+            dss_mod.Transformers.Name(full.split('.', 1)[1])
+            windings = []
+            for w in range(1, int(dss_mod.Transformers.NumWindings()) + 1):
+                dss_mod.Transformers.Wdg(w)
+                windings.append((bus_of(buses[w - 1]) if w - 1 < len(buses) else None,
+                                 bool(dss_mod.Transformers.IsDelta()), float(dss_mod.Transformers.kV())))
+            lead = str(dss_mod.Properties.Value('LeadLag') or '').strip().lower() in ('lead', 'euro')
+            hv = max(range(len(windings)), key=lambda i: (windings[i][2], -i))
+            for i, (bus, delta, kv) in enumerate(windings):
+                if i == hv or bus is None or windings[hv][0] is None:
+                    continue
+                shift = 0.0 if delta == windings[hv][1] else (30.0 if lead else -30.0)
+                adj[windings[hv][0]].append((bus, shift))
+                adj[bus].append((windings[hv][0], -shift))
+            continue
+        if len(buses) >= 2 and buses[0] and buses[1] and buses[0] != buses[1]:
+            adj[buses[0]].append((buses[1], 0.0))
+            adj[buses[1]].append((buses[0], 0.0))
+    frame = {}
+    roots = []
+    for name in dss_mod.Vsources.AllNames() or []:
+        dss_mod.Vsources.Name(name)
+        roots.append(bus_of(dss_mod.CktElement.BusNames()[0]))
+    for name in dss_mod.Generators.AllNames() or []:
+        if name and name.lower() != 'none':
+            dss_mod.Generators.Name(name)
+            roots.append(bus_of(dss_mod.CktElement.BusNames()[0]))
+    for root in roots:
+        if root in frame:
+            continue
+        frame[root] = 0.0
+        todo = [root]
+        while todo:
+            x = todo.pop()
+            for y, shift in adj[x]:
+                if y not in frame:
+                    frame[y] = frame[x] + shift
+                    todo.append(y)
+    return frame
+
+
+def _pandapower_angle_frame(net, bus_by_name):
+    """
+    Each bus's phase shift from its grid in pandapower, exactly: the transformers' shift_degree
+    summed along the network (the LV side lags its HV side by shift_degree), from 0 at each
+    external grid (or a generator where an island has none). {bus name (lower): degrees}.
+    """
+    import collections
+    adj = collections.defaultdict(list)
+
+    def link(a, b, shift):
+        adj[int(a)].append((int(b), -shift))
+        adj[int(b)].append((int(a), shift))
+
+    def active(table):
+        t = net[table] if table in net and len(net[table]) else None
+        return t[t['in_service'].astype(bool)] if t is not None and 'in_service' in t else t
+
+    for table, f, t in (('line', 'from_bus', 'to_bus'), ('impedance', 'from_bus', 'to_bus')):
+        rows = active(table)
+        if rows is not None:
+            for x, y in zip(rows[f], rows[t]):
+                link(x, y, 0.0)
+    if 'switch' in net and len(net.switch):
+        sw = net.switch[(net.switch.et == 'b') & net.switch.closed.astype(bool)]
+        for x, y in zip(sw.bus, sw.element):
+            link(x, y, 0.0)
+    rows = active('trafo')
+    if rows is not None:
+        for x, y, sh in zip(rows.hv_bus, rows.lv_bus, rows.shift_degree.fillna(0.0)):
+            link(x, y, float(sh))
+    rows = active('trafo3w')
+    if rows is not None:
+        for h, m, l, sm, sl in zip(rows.hv_bus, rows.mv_bus, rows.lv_bus,
+                                   rows.shift_mv_degree.fillna(0.0), rows.shift_lv_degree.fillna(0.0)):
+            link(h, m, float(sm))
+            link(h, l, float(sl))
+    frame = {}
+    roots = [int(b) for b in net.ext_grid.bus] + [int(b) for b in net.gen.bus]
+    for root in roots:
+        if root in frame:
+            continue
+        frame[root] = 0.0
+        todo = [root]
+        while todo:
+            x = todo.pop()
+            for y, shift in adj[x]:
+                if y not in frame:
+                    frame[y] = frame[x] + shift
+                    todo.append(y)
+    return {name: frame.get(int(b), 0.0) for name, b in bus_by_name.items()}
+
+
+def _opendss_seed_generators_from_pandapower(dss_mod, execute_dss_command, in_data, frequency, generators_dict):
+    """
+    The fundamental for harmonic analysis at Electrisim's own (pandapower) operating point, for
+    grids where OpenDSS cannot find one itself (IEEE 24/39/145/300, GB reduced, Italian 10-bus:
+    its voltage-controlled generator, Model=3, loses the solution part way up a load ramp).
+
+    Each voltage-controlled generator becomes what OpenDSS makes of it in harmonics mode
+    anyway - a source behind its subtransient impedance (Xdpp, XRdp) - with the EMF that
+    delivers pandapower's P and Q at pandapower's bus voltage, and each grid source's EMF is
+    set the same way from pandapower's slack. The solve that follows then reproduces
+    pandapower's load flow (the one Electrisim reports); harmonic results are unchanged in
+    kind, since the generator's harmonic model is that same source.
+
+    Returns (True, '', Electrisim's load-flow result) or (False, why, None). The circuit is left
+    with the substitutions made.
+    """
+    import copy
+    import pandapower as pp
+
+    def number(text, default):
+        try:
+            out = float(text)
+        except (TypeError, ValueError):
+            return default
+        return out if math.isfinite(out) else default
+
+    model3 = {}
+    for key, name in (generators_dict or {}).items():
+        try:
+            dss_mod.Generators.Name(name)
+            if dss_mod.Properties.Value('Model').strip() == '3':
+                model3[key] = name
+        except Exception:   # noqa: BLE001 - not a generator OpenDSS knows
+            continue
+    if not model3:
+        return False, 'no voltage-controlled generator', None
+    try:
+        pp_out, net = _opendss_electrisim_load_flow(in_data, frequency, return_net=True,
+                                                    grid_behind_impedance=False)
+    except Exception as exc:   # noqa: BLE001 - said in the result
+        return False, f"Electrisim's load flow failed: {exc}", None
+
+    bus_by_name = {str(net.bus.at[b, 'name']).lower(): b for b in net.bus.index}
+    gen_by_name = {str(net.gen.at[g, 'name']).lower(): g for g in net.gen.index}
+    # Every generator pandapower holds a voltage with, whatever OpenDSS made of it (some come
+    # over as P-Q, Model=1), and every Model=3 one.
+    for key, name in (generators_dict or {}).items():
+        if str(key).lower() in gen_by_name or name.lower() in gen_by_name:
+            model3.setdefault(key, name)
+    pp_frame = _pandapower_angle_frame(net, bus_by_name)
+    dss_frame = _opendss_angle_frame(dss_mod, execute_dss_command)
+
+    plans = []
+    for key, name in model3.items():
+        g = gen_by_name.get(str(key).lower(), gen_by_name.get(name.lower()))
+        dss_mod.Generators.Name(name)
+        bus = dss_mod.CktElement.BusNames()[0].split('.')[0].lower()
+        b = bus_by_name.get(bus)
+        if g is None or b is None or bus not in dss_frame:
+            missing = ('generator' if g is None else 'bus' if b is None else 'no-load angle')
+            return False, f"generator {name} at bus {bus}: {missing} not found", None
+        if not bool(net.gen.at[g, 'in_service']):
+            continue
+        vm, va = float(net.res_bus.at[b, 'vm_pu']), float(net.res_bus.at[b, 'va_degree'])
+        p_mw, q_mvar = float(net.res_gen.at[g, 'p_mw']), float(net.res_gen.at[g, 'q_mvar'])
+        if not all(math.isfinite(v) for v in (vm, va, p_mw, q_mvar)):
+            return False, "Electrisim's load flow has no finite result at generator " + name, None
+        # Xdpp is per unit of the machine's own rating; the bus voltage is per unit of the bus's.
+        gen_kv = float(dss_mod.Generators.kV())
+        kv = float(net.bus.at[b, 'vn_kv'])
+        kva = float(dss_mod.Generators.kVARated() or 0.0) or max(abs(complex(p_mw, q_mvar)) * 1000.0 / 0.85, 1.0)
+        xdpp = number(dss_mod.Properties.Value('Xdpp'), 0.20) or 0.20
+        xr = number(dss_mod.Properties.Value('XRdp'), 20.0) or 20.0
+        z_base = gen_kv ** 2 / (kva / 1000.0)
+        z = complex(xdpp * z_base / xr, xdpp * z_base)
+        angle = va + dss_frame[bus] - pp_frame.get(bus, 0.0)
+        v = vm * kv * 1000.0 / math.sqrt(3) * cmath.exp(1j * math.radians(angle))
+        i = (complex(p_mw, q_mvar) * 1e6 / 3.0 / v).conjugate()
+        e = v + z * i
+        delta = 'delta' in dss_mod.Properties.Value('conn').lower()
+        z0 = z * 1000.0 if delta else z   # a delta machine offers zero sequence no path
+        plans.append((name, bus, kv, e, z, z0))
+
+    # Each grid source: the EMF behind its impedance that gives pandapower's slack P and Q at
+    # pandapower's slack voltage, so the grid's bus sits at its set point as in pandapower and ETAP.
+    grid_edits = []
+    grid_at = {}
+    for g in net.ext_grid.index:
+        if bool(net.ext_grid.at[g, 'in_service']):
+            grid_at[str(net.bus.at[net.ext_grid.at[g, 'bus'], 'name']).lower()] = g
+    for vs_name in [n for n in dss_mod.Vsources.AllNames() or [] if not n.lower().endswith('_emf')]:
+        dss_mod.Vsources.Name(vs_name)
+        bus = dss_mod.CktElement.BusNames()[0].split('.')[0].lower()
+        g, b = grid_at.get(bus), bus_by_name.get(bus)
+        if g is None or b is None or bus not in dss_frame:
+            continue
+        vm, va = float(net.res_bus.at[b, 'vm_pu']), float(net.res_bus.at[b, 'va_degree'])
+        p_mw, q_mvar = float(net.res_ext_grid.at[g, 'p_mw']), float(net.res_ext_grid.at[g, 'q_mvar'])
+        if not all(math.isfinite(v) for v in (vm, va, p_mw, q_mvar)):
+            return False, "Electrisim's load flow has no finite result at the grid", None
+        kv = float(net.bus.at[b, 'vn_kv'])
+        source_kv = float(dss_mod.Vsources.BasekV())
+        z = complex(number(dss_mod.Properties.Value('R1'), 0.0), number(dss_mod.Properties.Value('X1'), 0.0))
+        angle = va + dss_frame[bus] - pp_frame.get(bus, 0.0)
+        v = vm * kv * 1000.0 / math.sqrt(3) * cmath.exp(1j * math.radians(angle))
+        e = v + z * (complex(p_mw, q_mvar) * 1e6 / 3.0 / v).conjugate()
+        grid_edits.append(f'Edit Vsource.{vs_name} pu={abs(e) * math.sqrt(3) / (source_kv * 1000.0):.8f} '
+                          f'angle={math.degrees(cmath.phase(e)):.6f}')
+    for command in grid_edits:
+        execute_dss_command(command)
+    # pandapower's loads draw their set power at any voltage; OpenDSS's turn to constant
+    # impedance outside Vminpu-Vmaxpu (0.95-1.05 by default).
+    execute_dss_command('BatchEdit Load..* Vminpu=0.5 Vmaxpu=1.5')
+
+    for name, bus, kv, e, z, z0 in plans:
+        execute_dss_command(f'Edit Generator.{name} enabled=no')
+        execute_dss_command(
+            f'New Vsource.{name}_emf Bus1={bus} basekv={kv} phases=3 '
+            f'pu={abs(e) * math.sqrt(3) / (kv * 1000.0):.8f} angle={math.degrees(cmath.phase(e)):.6f} '
+            f'R1={z.real:.6f} X1={z.imag:.6f} R0={z0.real:.6f} X0={z0.imag:.6f}')
+    return True, '', pp_out
+
+
+def _opendss_seed_mismatch(dss_mod, pp_out):
+    """(largest |V| difference in pu, bus, OpenDSS pu, Electrisim pu) between the solved circuit
+    and Electrisim's load flow, by positive-sequence kV (OpenDSS's own per-unit bases can differ)."""
+    worst = None
+    for row in (pp_out or {}).get('busbars') or []:
+        try:
+            vm, vm_kv = float(row['vm_pu']), float(row['vm_kv'])
+            name = str(row['name']).lower()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (vm > 0 and vm_kv > 0):
+            continue
+        try:
+            dss_mod.Circuit.SetActiveBus(name)
+            if dss_mod.Bus.Name().lower() != name:
+                continue
+            v = dss_mod.Bus.SeqVoltages()
+        except Exception:   # noqa: BLE001 - a bus OpenDSS does not have
+            continue
+        if len(v) < 2 or not math.isfinite(v[1]):
+            continue
+        got = v[1] * math.sqrt(3) / 1000.0 / (vm_kv / vm)
+        if worst is None or abs(got - vm) > worst[0]:
+            worst = (abs(got - vm), row.get('name'), got, vm)
+    return worst
+
+
+def _opendss_take_seed_load_flow(base_result, pp_out, drawn_data, note):
+    """
+    The load-flow part of a harmonic result whose fundamental was seeded from Electrisim's load
+    flow: OpenDSS's own did not converge, so its tables held its last iterate. Each row takes the
+    seeded operating point's values (pandapower's, which the seeded fundamental reproduces), and
+    the warnings about OpenDSS's failed iterate give way to one saying what was done.
+    """
+    def rows(*tables):
+        out = {}
+        for t in tables:
+            for r in pp_out.get(t) or []:
+                if isinstance(r, dict) and r.get('name') is not None:
+                    out[str(r['name'])] = r
+        return out
+
+    pp_bus = rows('busbars')
+    bus_of = {str(e.get('name')): e.get('bus') for e in drawn_data.values()
+              if isinstance(e, dict) and e.get('bus') is not None}
+    sources = {'busbars': ('busbars',), 'lines': ('lines',), 'loads': ('loads',),
+               'transformers': ('transformers',), 'shunts': ('shunts',),
+               'generators': ('generators', 'staticgenerators'), 'externalgrids': ('externalgrids',)}
+    for table, from_tables in sources.items():
+        by_name = rows(*from_tables)
+        for row in base_result.get(table) or []:
+            src = by_name.get(str(row.get('name')))
+            if not src:
+                continue
+            row.update({k: v for k, v in src.items() if k not in ('name', 'id') and not isinstance(v, (dict, list))})
+            if table in ('loads', 'shunts') and 'vm_pu' in row and 'vm_pu' not in src:
+                bus = pp_bus.get(str(bus_of.get(str(row.get('name')))))
+                if bus and 'vm_pu' in bus:
+                    row['vm_pu'] = bus['vm_pu']
+    stale = ('The load flow did not converge', 'OpenDSS load flow did not converge')
+    kept = [w for w in base_result.get('warnings') or []
+            if not str(w).startswith(stale) and not (str(w).startswith("Load '") and ' draws ' in str(w))]
+    base_result['warnings'] = kept + [note]
 
 
 def _opendss_converter_stand_ins(in_data, frequency):
@@ -880,11 +1220,275 @@ def _opendss_snapshot_solve_plans(algorithm, max_iterations):
             label += f', generator Vminpu={vminpu:.2f}'
         plans.append({'label': label, 'algorithm': algo,
                       'max_iterations': iters, 'gen_vminpu': vminpu})
+    # Last resort: OpenDSS's Model=3 (PV) generator often fails on meshed transmission
+    # grids (case9, case30, case300 ...). Hold each set-point with an outer loop on its
+    # kvar instead, the generators being constant P-Q (Model=1) inside each solve.
+    plans.append({'label': f'Normal, MaxIterations={retry_iters}, PV generators by outer Q loop',
+                  'algorithm': 'Normal', 'max_iterations': retry_iters, 'gen_vminpu': None,
+                  'pv_q_loop': True})
     return plans
+
+
+def _opendss_bus_v1_pu(dss_mod, bus_name):
+    """Positive-sequence voltage of a bus in pu of its kV base (L-N), or None."""
+    try:
+        dss_mod.Circuit.SetActiveBus(bus_name)
+        base_ln_kv = float(dss_mod.Bus.kVBase())
+        seq = dss_mod.Bus.SeqVoltages()
+        if base_ln_kv <= 0 or not seq or len(seq) < 2:
+            return None
+        v1 = float(seq[1]) / (base_ln_kv * 1000.0)
+        return v1 if math.isfinite(v1) else None
+    except Exception:
+        return None
+
+
+def _opendss_pv_q_loop(dss_mod, execute_dss_command, generators_dict, tol_pu=1e-4, max_outer=60):
+    """Solve with every voltage set-point held the way pandapower and ETAP hold it.
+
+    Controls and what each holds:
+      * each Model=3 generator becomes Model=1 (P-Q) and its kvar holds its Vpu;
+      * each Vsource's pu (its EMF) holds its own bus at that pu, so the external grid
+        is a swing bus at vm_pu, its short-circuit impedance still in the circuit for
+        harmonics and faults (OpenDSS otherwise drops the line charging and the slack's
+        flow across it: case24's 1,159 MVA grid put the 230 kV buses at 1.4-1.6 pu).
+    The sensitivity matrix is measured once by moving each control in turn (a diagonal
+    estimate from one joint move above 150 controls), then refined with Broyden updates.
+    When the full case does not solve from a flat start, load and generation are ramped
+    from 10 % to 100 %, each solve starting from the last one and the set-points held at
+    every step. Generators have no Q limits here, as in pandapower's load flow.
+    Returns True when every regulating control is within ``tol_pu`` on a converged solve
+    at full load. loadmult is restored either way.
+    """
+    import numpy as np
+
+    controls = []          # {'kind': 'gen'|'src', 'name', 'bus', 'vset', 'u', 'umin', 'umax', 'step'}
+    pq_gens = []           # (name, kW, kvar) of every generator, to scale P (and PQ units' Q)
+    for gen_name in dict.fromkeys((generators_dict or {}).values()):
+        if not gen_name:
+            continue
+        try:
+            dss_mod.Circuit.SetActiveElement(f'Generator.{gen_name}')
+            if not dss_mod.CktElement.Name():
+                continue
+            dss_mod.Generators.Name(str(gen_name))
+            model = int(float(dss_mod.Properties.Value('Model') or 1))
+            kw = float(dss_mod.Generators.kW())
+            kvar = float(dss_mod.Generators.kvar())
+            pq_gens.append([gen_name, kw, kvar, model == 3])
+            if model != 3:
+                continue
+            kva = float(dss_mod.Generators.kVARated() or 0.0)
+            controls.append({
+                'kind': 'gen', 'name': gen_name,
+                'bus': dss_mod.CktElement.BusNames()[0].split('.')[0],
+                'vset': float(dss_mod.Properties.Value('Vpu') or 1.0),
+                'u': kvar,
+                # No Q limits, as pandapower's load flow (enforce_q_lims off): the
+                # Maxkvar/Minkvar built for Model 3 are a stand-in, not the unit's limits.
+                'umax': float('inf'),
+                'umin': float('-inf'),
+                'step': max(abs(kva) * 0.02, abs(kvar) * 0.05, 1000.0),
+                'max_move': max(abs(kva) * 0.25, abs(kw) * 0.25, 10000.0),
+            })
+        except Exception as e:
+            print(f'[OpenDSS] PV loop: generator {gen_name} skipped ({e})')
+    try:
+        names = list(dss_mod.Vsources.AllNames() or [])
+    except Exception:
+        names = []
+    for src in names:
+        try:
+            dss_mod.Circuit.SetActiveElement(f'Vsource.{src}')
+            pu = float(dss_mod.Properties.Value('pu') or 1.0)
+            controls.append({
+                'kind': 'src', 'name': src,
+                'bus': dss_mod.CktElement.BusNames()[0].split('.')[0],
+                'vset': pu, 'u': pu, 'umin': 0.5 * pu, 'umax': 2.0 * pu, 'step': 0.01,
+                'max_move': 0.05,
+            })
+        except Exception as e:
+            print(f'[OpenDSS] PV loop: source {src} skipped ({e})')
+    if not any(c['kind'] == 'gen' for c in controls):
+        return False
+    n = len(controls)
+    for name, kw, kvar, is_pv in pq_gens:
+        if is_pv:
+            execute_dss_command(f'Edit Generator.{name} Model=1')
+
+    def set_u(i, u):
+        c = controls[i]
+        c['u'] = u
+        if c['kind'] == 'gen':
+            execute_dss_command(f"Edit Generator.{c['name']} kvar={u:.6f}")
+        else:
+            execute_dss_command(f"Edit Vsource.{c['name']} pu={u:.8f}")
+
+    def solve_v():
+        execute_dss_command('solve')
+        if not (_opendss_circuit_has_usable_solution(dss_mod) and dss_mod.Solution.Converged()):
+            return None
+        v = [_opendss_bus_v1_pu(dss_mod, c['bus']) for c in controls]
+        if any(x is None or x < 0.3 or x > 3.0 for x in v):
+            return None
+        return np.array(v)
+
+    def set_scale(s):
+        execute_dss_command(f'set loadmult={s:.6g}')
+        for name, kw, kvar, is_pv in pq_gens:
+            if is_pv:
+                execute_dss_command(f'Edit Generator.{name} kW={kw * s:.6f}')
+            else:
+                execute_dss_command(f'Edit Generator.{name} kW={kw * s:.6f} kvar={kvar * s:.6f}')
+
+    vset = np.array([c['vset'] for c in controls])
+    S = None
+    active = np.ones(n, dtype=bool)
+
+    def measure(v):
+        """Sensitivity of every controlled voltage to every control, at the current point."""
+        J = np.zeros((n, n))
+        if n <= 150:
+            for j in range(n):
+                u0 = controls[j]['u']
+                set_u(j, u0 + controls[j]['step'])
+                vj = solve_v()
+                set_u(j, u0)
+                if vj is None:
+                    return None
+                J[:, j] = (vj - v) / controls[j]['step']
+        else:
+            u0 = [c['u'] for c in controls]
+            for j in range(n):
+                set_u(j, u0[j] + controls[j]['step'])
+            vj = solve_v()
+            for j in range(n):
+                set_u(j, u0[j])
+            if vj is None:
+                return None
+            for j in range(n):
+                J[j, j] = (vj[j] - v[j]) / controls[j]['step']
+        for j in range(n):
+            if abs(J[j, j]) < 1e-12:
+                J[j, j] = 1e-12
+        return J
+
+    def regulate(v, iters, tol):
+        """Newton steps with Broyden updates; returns (v, ok)."""
+        nonlocal S
+        damp = 1.0
+        for _ in range(iters):
+            err = vset - v
+            if not active.any() or np.max(np.abs(err[active])) < tol:
+                return v, True
+            idx = np.flatnonzero(active)
+            try:
+                du_act = np.linalg.solve(S[np.ix_(idx, idx)], err[idx])
+            except np.linalg.LinAlgError:
+                du_act = np.linalg.lstsq(S[np.ix_(idx, idx)], err[idx], rcond=None)[0]
+            # Damped: one OpenDSS solve that diverges leaves NaN voltages the next solves
+            # start from, so no control moves more than its limit per step.
+            scale = 1.0
+            for k, i in enumerate(idx):
+                lim = controls[i]['max_move'] * damp
+                if abs(du_act[k]) > lim:
+                    scale = min(scale, lim / abs(du_act[k]))
+            du_act = du_act * scale
+            u_prev = [c['u'] for c in controls]
+            du = np.zeros(n)
+            for k, i in enumerate(idx):
+                c = controls[i]
+                u_new = c['u'] + du_act[k]
+                if u_new > c['umax'] or u_new < c['umin']:
+                    u_new = min(max(u_new, c['umin']), c['umax'])
+                    if c['kind'] == 'gen':
+                        active[i] = False
+                du[i] = u_new - c['u']
+                set_u(i, u_new)
+            v_new = solve_v()
+            if v_new is None:
+                # Undo the step, clear OpenDSS's diverged voltages (a mode change
+                # re-initialises them), measure afresh and go on with half the move.
+                if damp < 1e-3:
+                    return None, False
+                for i in range(n):
+                    set_u(i, u_prev[i])
+                execute_dss_command('set Mode=Snapshot')
+                v_back = solve_v()
+                if v_back is None:
+                    return None, False
+                S_new = measure(v_back)
+                if S_new is None:
+                    return None, False
+                S = S_new
+                v = solve_v()
+                if v is None:
+                    return None, False
+                damp *= 0.5
+                continue
+            dv = v_new - v
+            denom = float(du @ du)
+            if denom > 0:
+                S = S + np.outer(dv - S @ du, du) / denom
+            v = v_new
+        err = vset - v
+        return v, bool(not active.any() or np.max(np.abs(err[active])) < tol)
+
+    try:
+        lm0 = float(dss_mod.Solution.LoadMult())
+    except Exception:
+        lm0 = 1.0
+    ok = False
+    try:
+        # Ramp from the start: a diverged OpenDSS solve leaves NaN voltages behind that
+        # every later solve on the same circuit starts from, so full load is not tried first.
+        scales = [round(0.1 + 0.025 * k, 4) for k in range(37)]   # 10 % .. 100 %
+        set_scale(scales[0])
+        for i, c in enumerate(controls):
+            if c['kind'] == 'gen':   # the drawn kvar belongs to full load
+                set_u(i, c['u'] * scales[0])
+        v = solve_v()
+        if v is None:
+            print('[OpenDSS] PV loop: no solution at 10 % load')
+            return False
+        S = measure(v)
+        if S is None:
+            print('[OpenDSS] PV loop: sensitivities could not be measured')
+            return False
+        v = solve_v()
+        for s in scales:
+            if s != scales[0]:
+                set_scale(s)
+                v = solve_v()
+                if v is None:
+                    execute_dss_command('set Mode=Snapshot')   # re-initialise, then try once more
+                    v = solve_v()
+                if v is None:
+                    print(f'[OpenDSS] PV loop: no solution at {s:.0%} load')
+                    return False
+            final = s == 1.0
+            v, ok = regulate(v, max_outer if final else 25, tol_pu if final else 1e-3)
+            if v is None:
+                print(f'[OpenDSS] PV loop: set-points lost at {s:.0%} load')
+                return False
+        if not ok:
+            print(f'[OpenDSS] PV loop: largest set-point error {float(np.max(np.abs(vset - v))):.2e} pu '
+                  f'after {max_outer} steps at full load')
+        return ok
+    finally:
+        if lm0 != 1.0 or not ok:
+            execute_dss_command(f'set loadmult={lm0:.6g}')
 
 
 def _opendss_solve_snapshot_plan(dss_mod, execute_dss_command, plan, generators_dict=None):
     """Solve a freshly built circuit for one plan; Vminpu plans relax then restore PQ behaviour."""
+    if plan.get('pv_q_loop'):
+        if not generators_dict:
+            execute_dss_command('solve')
+            return _opendss_circuit_converged(dss_mod)
+        ok = _opendss_pv_q_loop(dss_mod, execute_dss_command, generators_dict)
+        print(f"[OpenDSS] PV generators by outer Q loop: {'held' if ok else 'not held'}")
+        return ok and _opendss_circuit_converged(dss_mod)
     vminpu = plan.get('gen_vminpu')
     if vminpu is not None and generators_dict:
         _opendss_set_all_generator_vminpu(execute_dss_command, generators_dict, vminpu)
@@ -1125,17 +1729,27 @@ def _collect_voltage_bases_from_in_data(in_data, BusbarsDictVoltage):
                 pass
     return sorted(levels, reverse=True)
 
-def _resolve_external_grid_basekv(in_data, bus_basekv):
-    """Use transformer HV rating when slack bus vn_kv was imported at LV level."""
+def _resolve_external_grid_basekv(in_data, bus_basekv, slack_bus=None):
+    """Use transformer HV rating when slack bus vn_kv was imported at LV level.
+
+    Only transformers whose HV terminal is the slack bus count: a slack on the LV side
+    of a step-down transformer (CIGRE HV: 22 kV slack under 220/22 kV) keeps its own kV.
+    Without ``slack_bus`` every transformer counts (old behaviour).
+    """
     try:
         bus_kv = float(bus_basekv)
     except (TypeError, ValueError):
         bus_kv = 110.0
+    slack_key = _sanitize_opendss_name(slack_bus) if slack_bus not in (None, '') else None
     hv_levels = []
     for elem in in_data.values():
         typ = elem.get('typ', '')
         if not (typ.startswith('Transformer') or typ.startswith('Two Winding')):
             continue
+        if slack_key is not None:
+            hv_ref = elem.get('busFrom') or elem.get('hv_bus')
+            if hv_ref in (None, '') or _sanitize_opendss_name(hv_ref) != slack_key:
+                continue
         try:
             hv = float(elem.get('vn_hv_kv') or 0)
             if hv > 0:
@@ -1234,7 +1848,7 @@ def _prescan_external_grid(in_data):
         ext_basekv = None
         for _belem in in_data.values():
             if 'Bus' in _belem.get('typ', '') and _sanitize_opendss_name(_belem.get('name', '')) == ext_bus:
-                ext_basekv = _resolve_external_grid_basekv(in_data, _belem.get('vn_kv', 110))
+                ext_basekv = _resolve_external_grid_basekv(in_data, _belem.get('vn_kv', 110), slack_bus=bus_ref)
                 break
         if ext_basekv is None:
             ext_basekv = 110.0
@@ -1321,7 +1935,7 @@ def _apply_equipment_bus_voltages(in_data, BusbarsDictVoltage, BusbarsDictConnec
             b = bus_key(elem.get('bus'))
             if b in BusbarsDictVoltage:
                 BusbarsDictVoltage[b] = _resolve_external_grid_basekv(
-                    in_data, BusbarsDictVoltage[b])
+                    in_data, BusbarsDictVoltage[b], slack_bus=elem.get('bus'))
 
 def create_busbars(in_data, dss, export_commands=False, opendss_commands=None):
     """Create busbars in OpenDSS circuit - Let OpenDSS handle bus creation automatically  when elements are connected"""
@@ -1679,7 +2293,8 @@ def create_load_1ph_element(dss, element_data, element_name, element_id, Busbars
         q_kvar = float(element_data.get('q_mvar', 0) or 0) * 1000
     load_name = element_name.replace(' ', '_')
     try:
-        load_cmd = f"New Load.{load_name} phases=1 Bus1={bus_terminal} kV={kv} kW={p_kw} kvar={abs(q_kvar)} conn={conn}"
+        # Signed: a load can supply reactive power (q_mvar < 0); abs() made it draw it.
+        load_cmd = f"New Load.{load_name} phases=1 Bus1={bus_terminal} kV={kv} kW={p_kw} kvar={q_kvar} conn={conn}"
         spectrum = element_data.get('spectrum', 'defaultload')
         if spectrum and str(spectrum).lower() == 'none':
             load_cmd += f" spectrum={_no_harmonics_spectrum(dss, execute_dss_command)}"
@@ -2391,7 +3006,9 @@ def create_load_element(dss, element_data, element_name, element_id, BusbarsDict
         
         try:
             # Create load command string
-            load_cmd = f"New Load.{load_name} Bus1={bus_name} kV={bus_voltage} kW={p_kw} kvar={abs(q_kvar)}"
+            # Signed: a load can supply reactive power (q_mvar < 0, IEEE 39-bus bus 12 and 20,
+            # GB reduced); abs() made it draw it and OpenDSS's load flow found no solution.
+            load_cmd = f"New Load.{load_name} Bus1={bus_name} kV={bus_voltage} kW={p_kw} kvar={q_kvar}"
             
             # For motors, add model parameter
             if is_motor:
@@ -3219,6 +3836,12 @@ def create_transformer_element(dss, element_data, element_name, element_id, Busb
                 cmd = f'Transformer.{element_name}.enabled=no'
                 print(f"[OpenDSS] {cmd}")
                 dss.Text.Command(cmd)
+            elif i0_percent < 0:
+                # A negative no-load current is capacitive: MATPOWER's transformer charging, which
+                # pandapower keeps as the magnetising branch (GB reduced: -1 to -4 %). OpenDSS's
+                # %imag cannot be negative, so it is the capacitor it amounts to, at the HV terminal.
+                execute_dss_command(f"New Capacitor.{element_name}_i0 Bus1={bus_hv_name} Phases=3 "
+                                    f"kV={kv_hv} kvar={-i0_percent / 100.0 * sn_kva:.3f}")
             # print(f"Command: {transformer_cmd}")  # Reduced logging
             
             # Log loss parameters if they are included
@@ -3481,8 +4104,27 @@ def create_capacitor_element(dss, element_data, element_name, element_id, Busbar
                                         f"X={hf['x_l_ohm']:.6f} {damping}")
                 else:
                     # Use bus name directly - OpenDSS will create bus automatically
-                    simple_cmd = f"New Capacitor.{element_name} Bus1={bus_name} kvar={abs(q_kvar)} kV={bus_voltage}"
+                    # Its kvar is at its own rating (vn_kv) where the request gives one, as in
+                    # pandapower: IEEE 145-bus has 100 kV capacitors on 230 kV buses.
+                    try:
+                        rated_kv = float(element_data.get('vn_kv'))
+                    except (TypeError, ValueError):
+                        rated_kv = 0.0
+                    rated_kv = rated_kv if math.isfinite(rated_kv) and rated_kv > 0 else bus_voltage
+                    simple_cmd = f"New Capacitor.{element_name} Bus1={bus_name} kvar={abs(q_kvar)} kV={rated_kv}"
                     execute_dss_command(simple_cmd)
+                    # Its losses, as pandapower takes them: P = |Q| x loss_factor at its rating, a
+                    # conductance. MATPOWER's shunt Gs comes over so (IEEE 145-bus: 2.83), and without
+                    # it neither solver found the grid's operating point. A shunt resistor (a Reactor
+                    # of R only): linear, so no harmonic source.
+                    try:
+                        loss_factor = float(element_data.get('loss_factor') or 0.0)
+                    except (TypeError, ValueError):
+                        loss_factor = 0.0
+                    loss_kw = abs(q_kvar) * loss_factor
+                    if math.isfinite(loss_kw) and loss_kw > 1e-3:
+                        execute_dss_command(f"New Reactor.{element_name}_loss Bus1={bus_name} Phases=3 "
+                                            f"R={float(rated_kv) ** 2 * 1000.0 / loss_kw:.6f} X=0")
                 # print(f"Command: {simple_cmd}")  # Reduced logging
                 
                 # Handle in_service status AFTER creating the element
@@ -3501,6 +4143,9 @@ def create_capacitor_element(dss, element_data, element_name, element_id, Busbar
                     cmd = f'Capacitor.{element_name}.enabled=no'
                     print(f"[OpenDSS] {cmd}")
                     dss.Text.Command(cmd)
+                    dss.Circuit.SetActiveElement(f'Reactor.{element_name}_loss')
+                    if dss.CktElement.Name().lower() == f'reactor.{element_name}_loss'.lower():
+                        dss.Text.Command(f'Reactor.{element_name}_loss.enabled=no')
 
                 CapacitorsDict[element_name] = element_name
                 CapacitorsDictId[element_name] = element_id
@@ -6520,6 +7165,11 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
     if not harmonic_orders:
         harmonic_orders = [3, 5, 7, 11, 13]
 
+    # The request as drawn, for Electrisim's own load flow should OpenDSS find no fundamental:
+    # building the OpenDSS circuit adds stand-in elements to it.
+    import copy as _copy
+    drawn_data = _copy.deepcopy(in_data)
+
     # ---- Step 1: run fundamental power flow for base results -------------------
     # The converters' AC sides once, for both circuits.
     converter_stand_ins = _opendss_converter_stand_ins(in_data, frequency)
@@ -6555,7 +7205,13 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
     # frequency power flow" - a server error - when it had none.
     converged = False
     plan = None
-    for plan in _opendss_snapshot_solve_plans(algorithm, max_iterations):
+    seed_note = ''
+    seed_result = None
+    harmonic_plans = _opendss_snapshot_solve_plans(algorithm, max_iterations) + [{
+        'label': "generators as sources at Electrisim's load-flow operating point",
+        'algorithm': 'Normal', 'max_iterations': max(int(max_iterations or 100), 100),
+        'gen_vminpu': None, 'seed_from_pandapower': True}]
+    for plan in harmonic_plans:
         opendss_commands.clear()
         execute_dss_command('clear')
         execute_dss_command(_new_circuit_command(ext_scan))
@@ -6654,8 +7310,35 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
             execute_dss_command('set NeglectLoadY=Yes')
 
         try:
-            converged = (_opendss_solve_snapshot_plan(dss, execute_dss_command, plan, GeneratorsDict)
-                         and dss.Solution.Converged())
+            if plan.get('seed_from_pandapower'):
+                seeded, why, seed_result = _opendss_seed_generators_from_pandapower(
+                    dss, execute_dss_command, drawn_data, frequency, GeneratorsDict)
+                print(f"[OpenDSS][HARMONICS] Generators seeded from Electrisim's load flow: {seeded} {why}")
+                if not seeded:
+                    plan = dict(plan, label=f"{plan['label']}: {why}")
+                    break
+                # From a start near the operating point: loads as constant impedance first (a linear
+                # solve, its voltages close to Electrisim's), then as set. From the no-load start
+                # OpenDSS found the high-voltage solution on GB reduced (1.45 pu at 1.0 pu buses).
+                execute_dss_command('set LoadModel=Admittance')
+                execute_dss_command('solve')
+                execute_dss_command(f'set LoadModel={loadmodel}')
+                execute_dss_command('solve')
+                converged = _opendss_circuit_converged(dss) and dss.Solution.Converged()
+                seed_note = ("OpenDSS's own load flow found no solution for this grid (its voltage-controlled "
+                             "generators), so the fundamental is Electrisim's load flow: each voltage-controlled "
+                             "generator is the source behind its subtransient reactance that OpenDSS uses for it "
+                             "at harmonic frequencies, set to deliver the P and Q Electrisim's load flow gives it.")
+                worst = _opendss_seed_mismatch(dss, seed_result) if converged else None
+                if worst and worst[0] > 0.01:
+                    seed_note += (f" OpenDSS's network does not reproduce that load flow: bus {worst[1]} is at "
+                                  f"{worst[2]:.3f} pu against {worst[3]:.3f} pu ({worst[0]:.3f} pu apart), so "
+                                  "the two models of the grid differ - for example delta-wye transformers, which "
+                                  "OpenDSS shifts by 30 degrees and pandapower by their shift_degree, closing a "
+                                  "loop with a net phase shift. Treat these harmonic results with care.")
+            else:
+                converged = (_opendss_solve_snapshot_plan(dss, execute_dss_command, plan, GeneratorsDict)
+                             and dss.Solution.Converged())
         except Exception as e:
             print(f"[OpenDSS][HARMONICS] Fundamental solve failed ({plan['label']}): {e}")
             converged = False
@@ -6887,6 +7570,9 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
             line_thd[lk] = (math.sqrt(sum_sq) / i1) * 100.0
         else:
             line_thd[lk] = 0.0
+
+    if seed_note and seed_result:
+        _opendss_take_seed_load_flow(base_result, seed_result, drawn_data, seed_note)
 
     # ---- Step 8: enrich base_result with harmonic data -------------------------
     if "busbars" in base_result:

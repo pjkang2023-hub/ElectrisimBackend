@@ -198,5 +198,8 @@ def test_unconverged_load_flow_says_so(client, quiet, opendss_scratch, monkeypat
 def test_unconverged_fundamental_stops_the_harmonics_with_a_message(client, quiet, opendss_scratch, monkeypatch):
     """With no converged fundamental the harmonic analysis says so, not a server error."""
     monkeypatch.setattr(opendss_electrisim, '_opendss_snapshot_solve_plans', _stuck)
+    # and the last fallback, the fundamental from Electrisim's own load flow, has none either
+    monkeypatch.setattr(opendss_electrisim, '_opendss_seed_generators_from_pandapower',
+                        lambda *a, **k: (False, "Electrisim's load flow failed: test", None))
     result = _post(client, quiet, _campus('harmonic'))
     assert 'did not converge' in (result.get('error') or ''), result
