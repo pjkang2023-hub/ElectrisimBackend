@@ -12739,7 +12739,7 @@ def _contingency_ties(net):
     return [i for i in sw.index if sw.at[i, 'et'] == 'b' and not bool(sw.at[i, 'closed'])]
 
 
-def _contingency_transfer(net_cont, ties):
+def _contingency_transfer(net_cont, ties, **pf_kwargs):
     """
     After an outage, each open bus tie with a live bus on one side and a dead
     one on the other closes - the transfer a site's scheme makes - and the
@@ -12755,7 +12755,7 @@ def _contingency_transfer(net_cont, ties):
             break
         net_cont.switch.at[go[0], 'closed'] = True
         closed.append(_contingency_friendly_name(net_cont, net_cont.switch.at[go[0], 'name']))
-        _electrisim_runpp(net_cont, algorithm='nr', calculate_voltage_angles=True)
+        _electrisim_runpp(net_cont, algorithm='nr', calculate_voltage_angles=True, **pf_kwargs)
     return closed
 
 
@@ -12777,7 +12777,13 @@ def contingency_analysis(net, contingency_params):
         min_vm_pu = float(contingency_params.get('min_vm_pu', 0.95))
         max_vm_pu = float(contingency_params.get('max_vm_pu', 1.05))
         max_loading_percent = float(contingency_params.get('max_loading_percent', 100))
-        
+        # Generator reactive limits, on unless switched off: with them off a
+        # generator held its voltage at any Q - on case5 one rated 30 Mvar gave
+        # 142 Mvar after an outage, its bus voltage better than it would be.
+        # ETAP's contingency study keeps them on too.
+        q_limits = str(contingency_params.get('q_limits', 'true')).strip().lower() in ('true', '1', 'yes')
+        pf_q = {'enforce_q_lims': q_limits or bool(getattr(net, '_electrisim_enforce_q_lims', False))}
+
         # Validate network connectivity, naming the buses as the diagram does:
         # the raw set read "{np.int64(5), np.int64(6), np.int64(7)}".
         isolated = isolated_buses_message(net)
@@ -12787,7 +12793,7 @@ def contingency_analysis(net, contingency_params):
         # Check if network has elements
         
         # Run base case power flow
-        _electrisim_runpp(net, algorithm='nr', calculate_voltage_angles=True)
+        _electrisim_runpp(net, algorithm='nr', calculate_voltage_angles=True, **pf_q)
         
         # Define contingency cases based on element type
         contingency_cases = []
@@ -12935,9 +12941,9 @@ def contingency_analysis(net, contingency_params):
                         net_cont, net_cont.electrisim_dc_dc_converters[contingency_case['element_idx']], False)
 
                 # Run power flow for contingency case
-                _electrisim_runpp(net_cont, algorithm='nr', calculate_voltage_angles=True)
+                _electrisim_runpp(net_cont, algorithm='nr', calculate_voltage_angles=True, **pf_q)
                 # A supply lost: the open bus ties close where they would restore it.
-                ties_closed = _contingency_transfer(net_cont, ties) if ties else []
+                ties_closed = _contingency_transfer(net_cont, ties, **pf_q) if ties else []
                 if ties_closed:
                     contingency_case = {**contingency_case,
                                         'outage_name': contingency_case['description'].split(' ', 3)[-1],
@@ -13176,7 +13182,8 @@ def contingency_analysis(net, contingency_params):
             'violations': violations,
             'critical_contingencies': critical_contingencies,
             'total_violations': len(violations),
-            'total_critical': len(critical_contingencies)
+            'total_critical': len(critical_contingencies),
+            'q_limits_enforced': pf_q['enforce_q_lims'],
         }
         
         # Prepare output classes for consistent formatting
