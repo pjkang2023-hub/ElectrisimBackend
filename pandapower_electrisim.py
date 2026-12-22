@@ -13388,18 +13388,21 @@ def optimalPowerFlow(net, opf_params):
         )
 
         # OPF limits for external grids / storage (needed for PWL breakpoints)
+        # The slack must be free to import and to export: a network whose generation exceeds its load sends
+        # power back to the grid (negative P). A missing bound opens that side wide; a degenerate range
+        # (0|0 as drawn, NaN, empty or inverted span) opens both sides, as the Q limits do below. A valid
+        # explicit range is the user's and is kept.
         if not net.ext_grid.empty:
-            if 'min_p_mw' not in net.ext_grid.columns:
-                net.ext_grid['min_p_mw'] = 0.0
-            else:
-                net.ext_grid['min_p_mw'] = pd.to_numeric(net.ext_grid['min_p_mw'], errors='coerce').fillna(0.0)
-            if 'max_p_mw' not in net.ext_grid.columns:
-                net.ext_grid['max_p_mw'] = 1e6
-            else:
-                net.ext_grid['max_p_mw'] = pd.to_numeric(net.ext_grid['max_p_mw'], errors='coerce')
-                net.ext_grid['max_p_mw'] = net.ext_grid['max_p_mw'].where(net.ext_grid['max_p_mw'].notna(), 1e6)
-            slack_need_wide_cap = net.ext_grid['max_p_mw'] <= net.ext_grid['min_p_mw']
-            net.ext_grid.loc[slack_need_wide_cap, 'max_p_mw'] = net.ext_grid.loc[slack_need_wide_cap, 'min_p_mw'] + 1e6
+            BIG_P = 1e6
+            for col in ('min_p_mw', 'max_p_mw'):
+                if col not in net.ext_grid.columns:
+                    net.ext_grid[col] = np.nan
+                net.ext_grid[col] = pd.to_numeric(net.ext_grid[col], errors='coerce')
+            mnp = net.ext_grid['min_p_mw']
+            mxp = net.ext_grid['max_p_mw']
+            degenerate = mnp.notna() & mxp.notna() & ((mxp - mnp) <= 1e-12)
+            net.ext_grid['min_p_mw'] = mnp.where(mnp.notna() & ~degenerate, -BIG_P)
+            net.ext_grid['max_p_mw'] = mxp.where(mxp.notna() & ~degenerate, BIG_P)
 
         if hasattr(net, 'storage') and not net.storage.empty:
             if 'min_p_mw' not in net.storage.columns:
