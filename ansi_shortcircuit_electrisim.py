@@ -148,7 +148,12 @@ def _lv_extra_multiplier(xr: float, device_class: str, freq_hz: float = 60.0) ->
 
 
 def _machine_x_multiplier(network: str, machine_kind: str, hp: float = 0.0) -> float:
-    """ANSI reactance multiplier on subtransient base."""
+    """ANSI reactance multiplier on subtransient base.
+
+    Interrupting network (IEEE C37.010 table): generators and condensers 1.0 x X''d,
+    synchronous motors ("sync_motor") 1.5 x X''d. 1.5 is the synchronous motors' value,
+    not a generator's; ETAP uses 1.0 for generators as well.
+    """
     if network == NETWORK_FIRST:
         return 1.0
     if network == NETWORK_INT:
@@ -156,7 +161,9 @@ def _machine_x_multiplier(network: str, machine_kind: str, hp: float = 0.0) -> f
             if hp > 0 and hp < 50.0:
                 return 0.0
             return 4.5
-        return 1.5
+        if machine_kind == "sync_motor":
+            return 1.5
+        return 1.0
     if network == NETWORK_30:
         if machine_kind == "motor":
             return 0.0
@@ -297,6 +304,53 @@ def _y_add_shunt(ppci, bus_ppc: int, y_pu: complex):
     """
     ppci["bus"][bus_ppc, GS] += y_pu.real * ppci["baseMVA"]
     ppci["bus"][bus_ppc, BS] += y_pu.imag * ppci["baseMVA"]
+    # Each source's own impedance, for the separate R and X networks of the X/R.
+    if abs(y_pu) > 0:
+        ppci.setdefault("_ansi_sources", []).append((int(bus_ppc), 1.0 / complex(y_pu)))
+
+
+# Floor for a zero R (or X) when the R-only (X-only) network is built: ETAP's value, per unit.
+_SEPARATE_NET_FLOOR_PU = 8e-8
+
+
+def _separate_rx_diag(net, ppci) -> Tuple[np.ndarray, np.ndarray]:
+    """Thevenin R and X per bus from separate R-only and X-only networks.
+
+    IEEE C37.010 (and ETAP) take a fault point's X/R from two reductions: R from the
+    network with every reactance zero, X from the network with every resistance zero.
+    The complex Thevenin impedance's own X/R is not that, and the peak and breaking
+    factors depend on X/R. Line charging is left out of both, as in the standard.
+    """
+    out = []
+    for mode in ("r", "x"):
+        bus = ppci["bus"].copy()
+        branch = ppci["branch"].copy()
+        bus[:, GS] = 0.0
+        bus[:, BS] = 0.0
+        branch[:, [BR_B, BR_G]] = 0.0
+        if mode == "r":
+            r = np.real(branch[:, BR_R]).copy()
+            r[r <= 0] = _SEPARATE_NET_FLOOR_PU
+            branch[:, BR_R] = r
+            branch[:, BR_X] = 0.0
+        else:
+            x = np.real(branch[:, BR_X]).copy()
+            x[np.abs(x) <= 0] = _SEPARATE_NET_FLOOR_PU
+            branch[:, BR_X] = x
+            branch[:, BR_R] = 0.0
+        sep = {"baseMVA": ppci["baseMVA"], "bus": bus, "branch": branch, "internal": {}}
+        for b, z in ppci.get("_ansi_sources", ()):
+            if mode == "r":
+                y = 1.0 / max(z.real, _SEPARATE_NET_FLOOR_PU)
+            else:
+                y = 1.0 / complex(0.0, z.imag if abs(z.imag) > 0 else _SEPARATE_NET_FLOOR_PU)
+            bus[b, GS] += complex(y).real * ppci["baseMVA"]
+            bus[b, BS] += complex(y).imag * ppci["baseMVA"]
+        _calc_ybus(sep)
+        _calc_zbus(net, sep)
+        d = np.diag(sep["internal"]["Zbus"]).astype(np.complex128)
+        out.append(np.real(d) if mode == "r" else np.imag(d))
+    return out[0], out[1]
 
 
 def _z_to_y_pu(r_ohm: float, x_ohm: float, base_z_ohm: float) -> complex:
@@ -356,7 +410,7 @@ def _add_gen_ansi(net, ppci, network: str, gen_meta: Dict[int, dict]):
         mtype = str(row.get("ansi_machine_type", "turbo") or "turbo").lower()
         if mtype not in ANSI_MACHINE_TYPES:
             mtype = "turbo"
-        mult = _machine_x_multiplier(network, "gen")
+        mult = _machine_x_multiplier(network, "sync_motor" if mtype == "sync_motor" else "gen")
         if mult <= 0:
             continue
         x_ohm = xdss * mult * (vn_gen * vn_gen) / sn
@@ -781,7 +835,11 @@ def _fault_currents_ka(
     r_fault_ohm: float,
     x_fault_ohm: float,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return (i_sym_ka, r_ohm, x_ohm) per ppci bus index."""
+    """Return (i_sym_ka, r_ohm, x_ohm, r_sep_ohm, x_sep_ohm) per ppci bus index.
+
+    r_ohm, x_ohm: the complex Thevenin impedance (what the current comes from).
+    r_sep_ohm, x_sep_ohm: from the separate R and X networks, for the X/R (C37.010).
+    """
     n = ppci["bus"].shape[0]
     z_diag = np.diag(ppci["internal"]["Zbus"]).astype(np.complex128)
     base_kv = ppci["bus"][:, BASE_KV]
@@ -794,6 +852,9 @@ def _fault_currents_ka(
     i_sym = np.zeros(n, dtype=float)
     r_eq = np.zeros(n, dtype=float)
     x_eq = np.zeros(n, dtype=float)
+    r_sep = np.zeros(n, dtype=float)
+    x_sep = np.zeros(n, dtype=float)
+    r1_sep, x1_sep = ppci["internal"]["sep_rx"]
     z0_diag = None
     floating = np.zeros(n, dtype=bool)
     if fault == "1ph" and ppci0 is not None:
@@ -809,8 +870,16 @@ def _fault_currents_ka(
             # current as E / |Z| and the C37.010 ground-fault X/R,
             # (2 X1 + X0) / (2 R1 + R0).
             z_th = (2.0 * z_diag[b] + z0_diag[b]) / 3.0 + z_f
+            # Zero sequence stays complex in the X/R; the positive sequence is separated.
+            r_s = (2.0 * r1_sep[b] + z0_diag[b].real) / 3.0 + z_f.real
+            x_s = (2.0 * x1_sep[b] + z0_diag[b].imag) / 3.0 + z_f.imag
+        else:
+            r_s = r1_sep[b] + z_f.real
+            x_s = x1_sep[b] + z_f.imag
         r_eq[b] = z_th.real * base_z[b]
         x_eq[b] = z_th.imag * base_z[b]
+        r_sep[b] = r_s * base_z[b]
+        x_sep[b] = x_s * base_z[b]
         z_abs = abs(z_th)
         if z_abs < 1e-12:
             z_abs = 1e-12
@@ -826,7 +895,7 @@ def _fault_currents_ka(
         else:
             i_pu = v / z_abs
         i_sym[b] = abs(i_pu) * base_i[b]
-    return i_sym, r_eq, x_eq
+    return i_sym, r_eq, x_eq, r_sep, x_sep
 
 
 def _branch_currents_ka(
@@ -1052,7 +1121,7 @@ def _solve_network(
 ) -> Dict[str, dict]:
     """Solve one ANSI network.
 
-    Returns {"bus": {pp_bus: (i_sym_ka, r_ohm, x_ohm)},
+    Returns {"bus": {pp_bus: (i_sym_ka, r_ohm, x_ohm, r_sep_ohm, x_sep_ohm)},
              "line": {pp_line: (i_from_ka, i_to_ka)},
              "trafo": {pp_trafo: (i_hv_ka, i_lv_ka)}}.
     """
@@ -1067,8 +1136,9 @@ def _solve_network(
     _add_storage_ansi(work, ppci, network)
     _calc_ybus(ppci)
     _calc_zbus(work, ppci)
+    ppci["internal"]["sep_rx"] = _separate_rx_diag(work, ppci)
     ppci0 = _build_zero_sequence_y(work, prefault_v) if fault == "1ph" else None
-    i_sym, r_eq, x_eq = _fault_currents_ka(ppci, ppci0, fault, prefault_v, r_fault_ohm, x_fault_ohm)
+    i_sym, r_eq, x_eq, r_sep, x_sep = _fault_currents_ka(ppci, ppci0, fault, prefault_v, r_fault_ohm, x_fault_ohm)
 
     # An island of grid-forming PCS: an earth or line-to-line fault no more than their current limit allows,
     # as in the IEC study.
@@ -1084,7 +1154,8 @@ def _solve_network(
         i_b = float(i_sym[ppc_b])
         if int(pp_bus) in caps:
             i_b = min(i_b, caps[int(pp_bus)])
-        buses[int(pp_bus)] = (i_b, float(r_eq[ppc_b]), float(x_eq[ppc_b]))
+        buses[int(pp_bus)] = (i_b, float(r_eq[ppc_b]), float(x_eq[ppc_b]),
+                              float(r_sep[ppc_b]), float(x_sep[ppc_b]))
 
     lines: Dict[int, Tuple[float, float]] = {}
     trafos: Dict[int, Tuple[float, float]] = {}
@@ -1207,13 +1278,14 @@ def shortcircuit_ansi(net, in_data, in_data_full=None) -> str:
             continue   # a grounding transformer's delta
         if bi not in rx_first:
             continue
-        i_fc_sym, r_ohm, x_ohm = rx_first[bi]
-        i_fc_int_sym = rx_int.get(bi, (0.0, 0.0, 0.0))[0]
-        i_steady = rx_30.get(bi, (0.0, 0.0, 0.0))[0]
-        r_i, x_i = rx_int.get(bi, (r_ohm, x_ohm))[1], rx_int.get(bi, (r_ohm, x_ohm))[2]
+        i_fc_sym, r_ohm, x_ohm, r_fs, x_fs = rx_first[bi]
+        i_fc_int_sym = rx_int.get(bi, (0.0,) * 5)[0]
+        i_steady = rx_30.get(bi, (0.0,) * 5)[0]
+        _, _, _, r_is, x_is = rx_int.get(bi, (0.0, r_ohm, x_ohm, r_fs, x_fs))
 
-        xr_fc = _xr_ratio(r_ohm, x_ohm)
-        xr_int = _xr_ratio(r_i, x_i)
+        # X/R from the separate R and X networks (C37.010), not from the complex impedance.
+        xr_fc = _xr_ratio(r_fs, x_fs)
+        xr_int = _xr_ratio(r_is, x_is)
 
         mf_peak = _peak_multiplier_remote(xr_fc, freq_hz)
         mf_int = _interrupting_multiplier_remote(xr_int, cp_cycles, freq_hz)
