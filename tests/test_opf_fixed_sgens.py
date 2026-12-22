@@ -8,8 +8,9 @@ never offered: ext grid Q -2.634 instead of the load flow's -2.4595 Mvar, voltag
 and 7 x 7.04 EUR/h of PV cost in the total. With nothing else to dispatch, the OPF must land on the
 load flow (plain pandapower, electrisim-bench/work/opf_pv100).
 
-A unit with a cost of its own, or marked controllable, keeps the old behaviour. The request is the PV 100MW
-OPF golden payload captured at frontend 8ea57dac (ids normalised to saved cell ids).
+A unit marked not controllable is fixed whatever its cost (the owner's rule, 21 Dec 2026); a unit marked
+controllable keeps its (default) cost and is dispatched. The requests are the PV 100MW OPF golden payload
+captured at frontend 8ea57dac and case5's step0 OPF payload (ids normalised to saved cell ids).
 """
 import json
 import os
@@ -57,17 +58,45 @@ def test_fixed_pv_units_stay_fixed(client, quiet):
     assert max(b['vm_pu'] for b in out['busbars']) == pytest.approx(1.02548, abs=1e-4)
 
 
-def test_a_unit_with_its_own_cost_is_still_dispatched(client, quiet):
-    """A cost drawn on the unit is read as 'dispatch this': it is made controllable, as before."""
+def test_a_unit_with_its_own_cost_stays_fixed(client, quiet):
+    """Owner's rule (21 Dec 2026): not controllable means fixed, whatever its cost."""
     p = _payload()
     first = _rows(p, 'Static Generator')[0]
     _params(p)['sgen_cost_cp1'] = {first['id']: 20}
     out = _run(client, quiet, p)
     by_id = {s['id']: s for s in out['staticgenerators']}
-    assert by_id[first['id']]['gen_cost'] == pytest.approx(20 * 0.352, rel=1e-3)
-    assert abs(by_id[first['id']]['q_mvar']) > 1e-3          # its Q is free now
-    others = [s for i, s in by_id.items() if i != first['id']]
-    assert all(s['q_mvar'] == pytest.approx(0.0, abs=1e-6) for s in others)
+    assert by_id[first['id']]['p_mw'] == pytest.approx(0.352, abs=1e-6)
+    assert all(s['q_mvar'] == pytest.approx(0.0, abs=1e-6) for s in by_id.values())
+    assert out['externalgrids'][0]['q_mvar'] == pytest.approx(-2.459476, abs=1e-4)
+
+
+def _case5():
+    with open(os.path.join(HERE, 'reference', 'case5.opf_payload_step0.json'), encoding='utf-8') as fh:
+        return json.load(fh)
+
+
+def test_case5_costed_fixed_sgen_keeps_its_setpoint(client, quiet):
+    """case5's static generator: controllable false, 15 EUR/MWh, setpoint 170 MW / 0 Mvar."""
+    p = _case5()
+    sg = _rows(p, 'Static Generator')
+    assert len(sg) == 1 and sg[0]['controllable'] == 'false' and _params(p)['sgen_cost_cp1'].get(sg[0]['id']) == 15
+    out = _run(client, quiet, p)
+    s = out['staticgenerators'][0]
+    assert s['p_mw'] == pytest.approx(170, abs=1e-6)
+    assert s['q_mvar'] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_case5_generator_marked_not_controllable_keeps_its_setpoint(client, quiet):
+    """The same rule for a generator: its P stays at the setpoint although it has a cost (10 EUR/MWh)."""
+    p = _case5()
+    gens = [v for v in p.values() if isinstance(v, dict) and v.get('typ') == 'Generator']
+    cheap = next(g for g in gens if _params(p)['generator_cost_cp1'][g['id']] == 10)    # 466.51 MW, max 600
+    free = _run(client, quiet, p)
+    free_p = {g['id']: g['p_mw'] for g in free['generators']}[cheap['id']]
+    assert abs(free_p - 466.51) > 1                                       # dispatched when controllable
+    cheap['controllable'] = 'false'
+    out = _run(client, quiet, p)
+    assert {g['id']: g['p_mw'] for g in out['generators']}[cheap['id']] == pytest.approx(466.51, abs=1e-6)
 
 
 def test_a_controllable_unit_without_a_cost_gets_the_default_cost(client, quiet):

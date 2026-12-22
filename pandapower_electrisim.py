@@ -14384,22 +14384,20 @@ def optimalPowerFlow(net, opf_params):
         return _jsonify_safe(response_data)
 
 
-def _sgen_fixed_without_cost(net, sg_idx, sgen_cp1_by_id):
-    """True when this static generator is not controllable and the request gives it no cost.
+def _sgen_not_controllable(net, sg_idx):
+    """True when this static generator is not controllable: the OPF keeps it at its setpoint, whatever its cost.
 
-    Such a unit (a PV system, say) is a fixed injection: it gets no default OPF cost. Every sgen with a cost row
-    is made controllable before the OPF runs, with its Q limits widened, so a default cost would turn a fixed unit
-    into a dispatchable one with free reactive power. pandapower stores a missing flag as False, so a unit with no
-    flag counts as not controllable. A unit marked controllable, or with a cost of its own, still gets its
-    (default) cost and is dispatched.
+    Such a unit gets no OPF cost row, neither the default nor one of its own. Every sgen with a cost row is made
+    controllable before the OPF runs, with its Q limits widened, so a cost would turn a fixed unit into a
+    dispatchable one with free reactive power. The owner's rule (21 Dec 2026): a generator or static generator
+    marked not controllable is always fixed. pandapower stores a missing flag as False, so within a network that
+    has the column, a unit with no flag counts as not controllable. Where no sgen carries the column at all, the
+    old behaviour stands: costed units are dispatched.
     """
     if 'controllable' not in net.sgen.columns:
         return False
     flag = net.sgen.at[sg_idx, 'controllable']
-    if flag is None or (isinstance(flag, float) and pd.isna(flag)) or bool(flag):
-        return False
-    row_id = net.sgen.at[sg_idx, 'id'] if 'id' in net.sgen.columns else None
-    return _lookup_generator_cost_scalar(sgen_cp1_by_id, row_id, None) is None
+    return not (flag is None or (isinstance(flag, float) and pd.isna(flag)) or bool(flag))
 
 
 def _lookup_generator_cost_scalar(cost_by_id, gen_row_id, default):
@@ -14646,7 +14644,7 @@ def setup_default_cost_functions(
             for sg_idx in net.sgen.index:
                 if _poly_row_exists(sg_idx, 'sgen'):
                     continue
-                if _sgen_fixed_without_cost(net, sg_idx, sgen_cp1_by_id):
+                if _sgen_not_controllable(net, sg_idx):
                     continue
                 row_id = net.sgen.loc[sg_idx, 'id'] if 'id' in net.sgen.columns else None
                 cp1 = _lookup_generator_cost_scalar(sgen_cp1_by_id, row_id, 20.0)
@@ -14736,7 +14734,7 @@ def setup_default_cost_functions(
             for sg_idx in net.sgen.index:
                 if _pwl_row_exists(sg_idx, 'sgen'):
                     continue
-                if _sgen_fixed_without_cost(net, sg_idx, sgen_cp1_by_id):
+                if _sgen_not_controllable(net, sg_idx):
                     continue
                 row_id = net.sgen.loc[sg_idx, 'id'] if 'id' in net.sgen.columns else None
                 slope = _lookup_generator_cost_scalar(sgen_cp1_by_id, row_id, 20.0)
