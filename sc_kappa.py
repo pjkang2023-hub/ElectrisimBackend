@@ -5,7 +5,9 @@ source's reactance at the equivalent frequency, as pandapower 3.3 does not.
 Method C takes the network at fc = 20 Hz (24 Hz at 60 Hz): each reactance
 times fc/f, then kappa from R/X_c x fc/f. pandapower scales the branches and
 a bus shunt with a conductance, but not one with none - its "TODO: Check
-this" - so an external grid given R/X 0 kept its 50 Hz reactance. On a
+this" - so an external grid given R/X 0 kept its 50 Hz reactance, as did a
+generator given no resistance (its fictitious R_Gf is only in the peak's
+admittance: the radial reference grid's gas engine, ip up to 1 % off). On a
 meshed network with a stiff grid that took kappa high: bess_overvoltage's
 132 kV POC 1.506 for the 1.447 ETAP and PSCAD give (ip +4.1 %), the same
 hand-worked at fc with and without the grid scaled.
