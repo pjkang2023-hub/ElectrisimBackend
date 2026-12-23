@@ -64,7 +64,9 @@ def _run(in_data, params):
     holds = bool(out.get('converged')) and reached and not lost and not failed_recovery
     reason = None
     if not holds:
-        reason = ('lost synchronism: ' + ', '.join(lost)) if lost else ('stopped at %.3f s of %.3f s' % (t[-1] if t else 0.0, tf)) if not reached \
+        why = {'stability_criteria': ' by the 180 degree machine-to-machine test',
+               'solver': ': the solver did not converge'}.get(out.get('stopped_by'), '')
+        reason = ('lost synchronism: ' + ', '.join(lost)) if lost else ('stopped at %.3f s of %.3f s%s' % (t[-1] if t else 0.0, tf, why)) if not reached \
             else 'did not converge' if not out.get('converged') else 'voltage %.3f pu at the end, under %.2f pu' % (v_end, recover)
     freq = [x for x in (out.get('frequency_hz') or []) if x is not None]
     return {'holds': holds, 'reason': reason, 'lost_synchronism': lost, 'run_end_s': t[-1] if t else None,
@@ -85,7 +87,10 @@ def critical_clearing(in_data, params):
     runs = []
 
     def holds(duration):
-        case = {**params, 'fault_bus': bus, 'fault_enabled': 'true', 'fault_tf': str(t_on), 'fault_tc': str(t_on + duration), 'tf': str(t_on + duration + watch)}
+        # Each rotor judged against the grid (lost synchronism, in run_tds),
+        # not stopped by ANDES at 180 degrees between two machines.
+        case = {**params, 'fault_bus': bus, 'fault_enabled': 'true', 'fault_tf': str(t_on), 'fault_tc': str(t_on + duration),
+                'tf': str(t_on + duration + watch), 'tds_criteria': 'false'}
         out = _run(in_data, case)
         runs.append({'duration_s': round(duration, 5), 'holds': out['holds'], 'reason': out.get('reason')})
         return out['holds']
