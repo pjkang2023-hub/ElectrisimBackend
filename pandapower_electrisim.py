@@ -6,6 +6,8 @@ import pandapower.contingency as contingency
 import pandapower.shortcircuit as sc
 import sc_current_sources
 sc_current_sources.install()     # IEC 60909's single-phase current-source share
+import pf_zip_loads
+pf_zip_loads.install()           # each bus draws what its constant-Z and constant-I loads do
 import pandapower.plotting as plt
 from pandapower.diagnostic import diagnostic
 import pandapower.topology as top
