@@ -249,21 +249,21 @@ def test_iec_short_circuit_adds_its_current_limit(client, quiet, control):
 
 def test_ansi_short_circuit_counts_it_as_its_current_limit(client, quiet):
     """
-    ANSI: a shunt drawing its current limit at rated voltage (R/X 0.1) in the
-    first-cycle and interrupting networks, none in the 30-cycle one:
-    I = (V / sqrt 3) |1 / Z_th + 1 / z|, z = V / (sqrt 3 x I_limit).
+    ANSI: a current source at its limit in the first-cycle and interrupting
+    networks, none in the 30-cycle one - at its own bus, its limit added to
+    what the grid gives: I = V / (sqrt 3 |Z_th|) + I_limit. (It was a shunt
+    drawing its limit at rated voltage, less as the voltage fell.)
     """
     base = _sc(client, quiet, ANSI_PARAMS)
     with_pcs = _sc(client, quiet, ANSI_PARAMS, _der('Battery', 'b1'),
                    _pcs('p1', 'b', 'b1', s_rated_mva=S_RATED, current_limit_pu=K))
     b0, b1 = base['b'], with_pcs['b']
     z_th = complex(b0['rk_ohm'], b0['xk_ohm'])
-    z_mag = 0.4 / (math.sqrt(3) * I_LIMIT)
-    x = z_mag / math.sqrt(1.01)
-    z_cs = complex(0.1 * x, x)
-    want = 0.4 / math.sqrt(3) * abs(1 / z_th + 1 / z_cs)
+    want = 0.4 / (math.sqrt(3) * abs(z_th)) + I_LIMIT
     assert b1['i_first_sym_ka'] == pytest.approx(want, rel=1e-6)
-    assert b1['i_interrupting_ka'] == pytest.approx(want, rel=1e-6)
+    assert b1['i_first_converter_ka'] == pytest.approx(I_LIMIT, rel=1e-6)
+    # No DC offset on its share: the interrupting duty adds it as it is.
+    assert b1['i_interrupting_ka'] == pytest.approx(b0['i_interrupting_ka'] + I_LIMIT, rel=1e-6)
     assert b1['i_steady_ka'] == pytest.approx(b0['i_steady_ka'], rel=1e-9)
 
 
