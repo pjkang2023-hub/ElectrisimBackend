@@ -3158,7 +3158,13 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
                 pass
 
         islanded = meta.get("islanded_after")
-        if islanded and islanded[2] or meta.get("free_islands") or meta.get("timed_events"):
+        # tds_criteria false: the critical clearing study's runs. ANDES's own
+        # test stopped each the moment two machines were 180 degrees apart -
+        # on IEEE 14 every fault past 365 ms, where ETAP's run swung to 141
+        # degrees against the grid and came back (385 ms). The study judges
+        # each rotor against its island's reference instead, below.
+        if islanded and islanded[2] or meta.get("free_islands") or meta.get("timed_events") \
+                or not _sb(params.get("tds_criteria"), True):
             # ANDES's rotor-angle stop criterion looks for machines in the
             # largest island and fails when none is left there; and it takes
             # angles against the rated frequency's, which an island off it
@@ -3190,12 +3196,21 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
         if limits is not None:
             limits.report(meta["warnings"])
         t = np.asarray(ss.dae.ts.t, dtype=float)
+        # Why a run stopped short: ANDES's rotor-angle test is not the solver failing.
+        stopped_by = None
         if not tds_ok and len(t):
-            # The run used to end with converged=false and no word of why;
-            # the plots just stopped.
-            meta["warnings"].append(
-                f"The simulation stopped at t = {t[-1]:.3f} s of {tf:g} s: the solver did not "
-                "converge there (often a loss of synchronism or voltage collapse).")
+            if "stability criteria" in str(getattr(ss.TDS, "err_msg", "") or ""):
+                stopped_by = "stability_criteria"
+                meta["warnings"].append(
+                    f"The simulation stopped at t = {t[-1]:.3f} s of {tf:g} s: two machines' rotor angles "
+                    "were more than 180 degrees apart (the solver's stability test). The solver itself did not fail.")
+            else:
+                stopped_by = "solver"
+                # The run used to end with converged=false and no word of why;
+                # the plots just stopped.
+                meta["warnings"].append(
+                    f"The simulation stopped at t = {t[-1]:.3f} s of {tf:g} s: the solver did not "
+                    "converge there (often a loss of synchronism or voltage collapse).")
         max_pts = int(_sf(params.get("max_points"), 800))
         t_ds = _downsample(t, max_pts)
         # indices for downsample of series
@@ -3403,6 +3418,7 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
             "error": False,
             "routine": "tds",
             "converged": tds_ok,
+            "stopped_by": stopped_by,
             "power_flow_converged": pf_ok,
             "time": [_clean_num(float(x)) for x in t_ds.tolist()],
             "omega": omega,

@@ -79,3 +79,26 @@ def test_auto_covers_every_line_generator_and_bus(client, quiet):
     result = G._post_study(client, quiet, request)['contingency_batch']
     assert result['n'] == expected
     assert all('holds' in r for r in result['results'])
+
+
+def test_cct_runs_judge_each_rotor_against_the_grid_and_say_why_a_run_stopped(monkeypatch):
+    # ANDES stopped every IEEE 14 run past 365 ms the moment two machines were
+    # 180 degrees apart, and the study called it "did not converge"; ETAP rode
+    # through to 385 ms. The study's runs now leave that test off, and a stop
+    # says what stopped it.
+    import andes_electrisim as ae
+    import dynamic_studies_electrisim as dyn
+    seen = []
+
+    def fake_run(request, case):
+        seen.append(case.get('tds_criteria'))
+        stopped = float(case['fault_tc']) - float(case['fault_tf']) > 0.3
+        return json.dumps({'converged': not stopped, 'stopped_by': 'stability_criteria' if stopped else None,
+                           'time': [0.0, 1.2 if stopped else float(case['tf'])], 'warnings': [], 'bus_voltage': []})
+
+    monkeypatch.setattr(ae, 'run_tds', fake_run)
+    result = dyn.critical_clearing({'0': {'typ': 'CriticalClearingAndes Parameters'}}, {'fault_bus': 'B1', 'cct_watch_s': 1})
+    assert set(seen) == {'false'}
+    assert result['cct_s'] == pytest.approx(0.3, abs=0.006)
+    stops = [r['reason'] for r in result['runs'] if not r['holds']]
+    assert stops and all('180 degree machine-to-machine test' in s and 'did not converge' not in s for s in stops)
