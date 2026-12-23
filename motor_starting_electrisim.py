@@ -405,6 +405,13 @@ def _undo_sources(net, added: Dict[str, list]) -> None:
         net[table].at[i, "in_service"] = True
 
 
+def _drop_starts(net, starts: List[Tuple[str, Any]]) -> None:
+    """Remove the elements that stood in for the starting motors, [(table, index)]."""
+    for table, idx in starts:
+        if idx in net[table].index:
+            net[table].drop(idx, inplace=True)
+
+
 def _steady_state_start(net, params: Dict[str, Any], in_data: Dict[str, Any]) -> Dict[str, Any]:
     warnings: List[str] = []
     method = str(params.get("starting_method") or params.get("method") or "dol")
@@ -457,9 +464,9 @@ def _steady_state_start(net, params: Dict[str, Any], in_data: Dict[str, Any]) ->
     vm_before = _snapshot_bus_vm(net)
     loading_before = _before_by_branch(net)
 
-    # --- During: locked-rotor loads ---
+    # --- During: locked rotors ---
     motor_results: List[Dict[str, Any]] = []
-    lr_load_indices: List[Any] = []
+    starts: List[Tuple[str, Any]] = []
 
     for idx in selected:
         row = net.motor.loc[idx]
@@ -489,20 +496,19 @@ def _steady_state_start(net, params: Dict[str, Any], in_data: Dict[str, Any]) ->
         # As a constant-power load it overstated the dip (4.87 % for 4.63 %
         # on the transmission reference grid) and the loadings. A soft
         # starter regulates its current instead.
+        # The impedance is a shunt, not a constant-impedance load: pandapower
+        # gives a bus one voltage dependence, the mean of its loads'
+        # percentages by count, for the bus's whole demand. Beside a
+        # constant-power load the locked rotor was half an impedance and the
+        # load the other half (radial, 0.15 points off ETAP's static start).
+        name_lr = f"__motor_start_lr_{name}"
         if method_meta.get("method", method) == "soft_start":
-            voltage_dependence = dict(const_i_p_percent=100, const_i_q_percent=100)
+            starts.append(("load", pp.create_load(
+                net, bus=bus, p_mw=p_mw, q_mvar=q_mvar, name=name_lr,
+                const_i_p_percent=100, const_i_q_percent=100)))
         else:
-            voltage_dependence = dict(const_z_p_percent=100, const_z_q_percent=100)
-        load_idx = pp.create_load(
-            net,
-            bus=bus,
-            p_mw=p_mw,
-            q_mvar=q_mvar,
-            name=f"__motor_start_lr_{name}",
-            in_service=True,
-            **voltage_dependence,
-        )
-        lr_load_indices.append(load_idx)
+            starts.append(("shunt", pp.create_shunt(
+                net, bus=bus, p_mw=p_mw, q_mvar=q_mvar, name=name_lr)))
         motor_results.append({
             "id": mid,
             "name": name,
@@ -525,9 +531,7 @@ def _steady_state_start(net, params: Dict[str, Any], in_data: Dict[str, Any]) ->
     _undo = (lambda: _undo_sources(net, sources)) if sources else (lambda: None)
     if err:
         _undo()
-        for li in lr_load_indices:
-            if li in net.load.index:
-                net.load.drop(li, inplace=True)
+        _drop_starts(net, starts)
         for idx, v in orig_in_service.items():
             net.motor.at[idx, "in_service"] = v
         for idx, v in orig_loading.items():
@@ -542,23 +546,21 @@ def _steady_state_start(net, params: Dict[str, Any], in_data: Dict[str, Any]) ->
     _add_loading_before(branches, loading_before)
     # The current and power the motor draws at the dipped voltage; the
     # nominal-voltage figures were reported.
-    for result, li in zip(motor_results, lr_load_indices):
-        p_act = float(net.res_load.at[li, "p_mw"])
-        q_act = float(net.res_load.at[li, "q_mvar"])
-        v_act = float(net.res_bus.at[int(net.load.at[li, "bus"]), "vm_pu"])
+    for result, (table, li) in zip(motor_results, starts):
+        p_act = float(net[f"res_{table}"].at[li, "p_mw"])
+        q_act = float(net[f"res_{table}"].at[li, "q_mvar"])
+        bus = int(net[table].at[li, "bus"])
+        v_act = float(net.res_bus.at[bus, "vm_pu"])
         result["i_start_nominal_ka"] = result["i_start_ka"]
         result["p_start_mw"] = _clean(p_act)
         result["q_start_mvar"] = _clean(q_act)
-        bus_vn = float(net.bus.at[int(net.load.at[li, "bus"]), "vn_kv"])
+        bus_vn = float(net.bus.at[bus, "vn_kv"])
         if bus_vn > 0 and v_act > 0:
             result["i_start_ka"] = _clean(math.hypot(p_act, q_act) / (math.sqrt(3.0) * bus_vn * v_act))
             result["v_motor_percent"] = _clean(100.0 * v_act * bus_vn / result["vn_kv"]) if result.get("vn_kv") else None
     _undo()
 
-    # Remove LR loads
-    for li in lr_load_indices:
-        if li in net.load.index:
-            net.load.drop(li, inplace=True)
+    _drop_starts(net, starts)
 
     # --- After: motors online at original loading ---
     for idx, v in orig_in_service.items():
