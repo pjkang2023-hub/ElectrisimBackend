@@ -476,40 +476,70 @@ def _add_sgen_ansi(net, ppci, network: str):
             x_ohm = z_lr / math.sqrt(1.0 + rx * rx)
             r_ohm = x_ohm * rx
             _y_add_shunt(ppci, bus_ppc, _z_to_y_pu(r_ohm, x_ohm, base_z))
-        elif row.get("current_source") or gtype == "current_source":
-            max_ik = _f(row.get("max_ik_ka"), 0.0)
-            if max_ik <= 0:
-                continue
-            rx = _f(row.get("rx"), 0.1) or 0.1
-            z_ohm = vn / (math.sqrt(3) * max_ik)
-            x_ohm = z_ohm / math.sqrt(1.0 + rx * rx)
-            r_ohm = x_ohm * rx
-            _y_add_shunt(ppci, bus_ppc, _z_to_y_pu(r_ohm, x_ohm, base_z))
+        # Full converters (PV, wind, battery, PCS) are current sources: _converter_sources.
 
 
-def _add_storage_ansi(net, ppci, network: str):
-    if not hasattr(net, "storage") or net.storage.empty:
-        return
+# A full converter's fault current, as a multiple of its rated current, where
+# the diagram gives no limit: the IEC study's default k for a static generator.
+CONVERTER_DEFAULT_K = 1.1
+
+
+def _converter_sources(net, network: str) -> Tuple[List[Tuple[int, float]], List[str]]:
+    """
+    The full converters' fault currents: [(pp bus, kA)], and the names of those
+    given the default. PV, wind and battery inverters hold their current at
+    their limit however deep the fault pulls the voltage - a current source,
+    not a voltage behind an impedance, and with no DC offset. Without a limit
+    on the element they gave nothing at all here, where the IEC study gave
+    each k x its rated current (k 1.1 by default); now each gives max_ik_ka,
+    or else k x its rated current. Momentary and interrupting networks only:
+    the 30-cycle network, for the smallest current, leaves them out as before.
+    """
     if network == NETWORK_30:
-        return
-    for _, row in net.storage[net.storage.in_service].iterrows():
-        max_ik = _f(row.get("max_ik_ka"), 0.0)
-        cs = row.get("current_source")
-        if not (cs in (True, "true", "True", 1, "1") or max_ik > 0):
-            continue
-        if max_ik <= 0:
-            continue
-        bus = int(row["bus"])
-        bus_ppc = _ppc_bus(net, bus)
-        if bus_ppc is None:
-            continue
-        vn = float(net.bus.at[bus, "vn_kv"])
-        base_z = vn * vn / ppci["baseMVA"]
-        rx = _f(row.get("rx"), 0.1) or 0.1
-        z_ohm = vn / (math.sqrt(3) * max_ik)
-        x_ohm = z_ohm / math.sqrt(1.0 + rx * rx)
-        r_ohm = x_ohm * rx
-        _y_add_shunt(ppci, bus_ppc, _z_to_y_pu(r_ohm, x_ohm, base_z))
+        return [], []
+    out: List[Tuple[int, float]] = []
+    defaulted: List[str] = []
+    tables = []
+    if hasattr(net, "sgen") and not net.sgen.empty:
+        tables.append(("sgen", net.sgen))
+    if hasattr(net, "storage") and not net.storage.empty:
+        tables.append(("storage", net.storage))
+    for table, df in tables:
+        for idx, row in df[df.in_service].iterrows():
+            gtype = str(row.get("generator_type", "") or "").lower()
+            if table == "sgen" and gtype.startswith("async"):
+                continue                     # induction machines: an impedance, in _add_sgen_ansi
+            bus = int(row["bus"])
+            if bus not in net.bus.index or _ppc_bus(net, bus) is None:
+                continue
+            i_ka = _f(row.get("max_ik_ka"), 0.0)
+            if i_ka <= 0:
+                sn = abs(_f(row.get("sn_mva"), 0.0))
+                if sn <= 0:
+                    # No rating: its output stands in, as for the IEC study's sources.
+                    sn = math.hypot(_f(row.get("p_mw"), 0.0), _f(row.get("q_mvar"), 0.0))
+                k = _f(row.get("k"), 0.0)
+                if k <= 0:
+                    k = CONVERTER_DEFAULT_K
+                vn = float(net.bus.at[bus, "vn_kv"])
+                if sn <= 0 or vn <= 0:
+                    continue
+                i_ka = k * sn / (math.sqrt(3.0) * vn)
+                defaulted.append(str(_display_name(net, row.get("name", idx), row.get("id"))))
+            out.append((bus, i_ka))
+    return out, defaulted
+
+
+def _converter_injections_pu(net, ppci, sources) -> np.ndarray:
+    """The converters' currents as a per-unit injection at each ppci bus."""
+    n = ppci["bus"].shape[0]
+    inj = np.zeros(n, dtype=np.complex128)
+    base_i = ppci["baseMVA"] / (math.sqrt(3) * ppci["bus"][:, BASE_KV])
+    for bus, i_ka in sources:
+        b = _ppc_bus(net, bus)
+        if b is not None and b < n:
+            inj[b] += i_ka / base_i[b]
+    return inj
 
 
 # ---------------------------------------------------------------------------
@@ -834,11 +864,15 @@ def _fault_currents_ka(
     prefault_v: float,
     r_fault_ohm: float,
     x_fault_ohm: float,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return (i_sym_ka, r_ohm, x_ohm, r_sep_ohm, x_sep_ohm) per ppci bus index.
+    injections: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, ...]:
+    """Return (i_sym_ka, r_ohm, x_ohm, r_sep_ohm, x_sep_ohm, i_conv_ka) per ppci bus index.
 
     r_ohm, x_ohm: the complex Thevenin impedance (what the current comes from).
     r_sep_ohm, x_sep_ohm: from the separate R and X networks, for the X/R (C37.010).
+    i_conv_ka: the full converters' share, already in i_sym_ka - as IEC 60909
+    adds current sources, |sum_j Z_fj I_j| / |Z_th|, the sequence networks'
+    Z_th for the fault type, added to the voltage sources' current.
     """
     n = ppci["bus"].shape[0]
     z_diag = np.diag(ppci["internal"]["Zbus"]).astype(np.complex128)
@@ -850,6 +884,10 @@ def _fault_currents_ka(
     base_i = base_mva / (math.sqrt(3) * base_kv)
 
     i_sym = np.zeros(n, dtype=float)
+    i_conv = np.zeros(n, dtype=float)
+    zi = None
+    if injections is not None and np.any(injections):
+        zi = ppci["internal"]["Zbus"].dot(injections)      # sum_j Z_fj I_j, each f
     r_eq = np.zeros(n, dtype=float)
     x_eq = np.zeros(n, dtype=float)
     r_sep = np.zeros(n, dtype=float)
@@ -894,8 +932,12 @@ def _fault_currents_ka(
             i_pu = 0.0
         else:
             i_pu = v / z_abs
-        i_sym[b] = abs(i_pu) * base_i[b]
-    return i_sym, r_eq, x_eq, r_sep, x_sep
+        i_cs = 0.0
+        if zi is not None and not (fault == "1ph" and floating[b]):
+            i_cs = abs(zi[b]) / z_abs * (math.sqrt(3.0) / 2.0 if fault == "2ph" else 1.0)
+        i_conv[b] = i_cs * base_i[b]
+        i_sym[b] = (abs(i_pu) + i_cs) * base_i[b]
+    return i_sym, r_eq, x_eq, r_sep, x_sep, i_conv
 
 
 def _branch_currents_ka(
@@ -905,8 +947,13 @@ def _branch_currents_ka(
     r_fault_ohm: float,
     x_fault_ohm: float,
     fault_ppc_indices: Optional[List[int]] = None,
+    injections: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Worst-case branch end currents in kA, per ppci branch row.
+
+    Full converters (injections, per unit) add their currents with the bus
+    shorted: V += Zbus I - Zbus[:, f] (Zbus[f, :] I) / Z_ff, turned so that at
+    the fault they add to the voltage sources' current, as the bus duty does.
 
     Superposition on the Zbus: a bolted fault at bus f draws I_f = V0 / Z_ff and
     leaves the bus voltages at V = V0 - Zbus[:, f] * I_f. The branch end currents
@@ -943,6 +990,7 @@ def _branch_currents_ka(
     max_f = np.zeros(n_br)
     max_t = np.zeros(n_br)
     v0 = np.full(n_bus, prefault_v, dtype=np.complex128)
+    zi = zbus.dot(injections) if injections is not None and np.any(injections) else None
 
     if fault_ppc_indices is None:
         fault_iter = range(n_bus)
@@ -957,6 +1005,11 @@ def _branch_currents_ka(
             continue
         i_f = (prefault_v * scale) / z_ff
         v = v0 - zbus[:, f] * i_f
+        if zi is not None:
+            i_cs = zi[f] / z_ff                       # what they add at the fault
+            if abs(i_cs) > 0:
+                turn = np.exp(1j * (np.angle(i_f) - np.angle(i_cs))) * scale
+                v = v + turn * (zi - zbus[:, f] * zi[f] / z_ff)
         np.maximum(max_f, np.abs(yf.dot(v)) * base_i[fb], out=max_f)
         np.maximum(max_t, np.abs(yt.dot(v)) * base_i[tb], out=max_t)
     return max_f, max_t
@@ -1133,12 +1186,14 @@ def _solve_network(
     _add_gen_ansi(work, ppci, network, gen_meta)
     _add_motor_ansi(work, ppci, network)
     _add_sgen_ansi(work, ppci, network)
-    _add_storage_ansi(work, ppci, network)
+    sources, defaulted = _converter_sources(work, network)
     _calc_ybus(ppci)
     _calc_zbus(work, ppci)
     ppci["internal"]["sep_rx"] = _separate_rx_diag(work, ppci)
     ppci0 = _build_zero_sequence_y(work, prefault_v) if fault == "1ph" else None
-    i_sym, r_eq, x_eq, r_sep, x_sep = _fault_currents_ka(ppci, ppci0, fault, prefault_v, r_fault_ohm, x_fault_ohm)
+    injections = _converter_injections_pu(work, ppci, sources) if sources else None
+    i_sym, r_eq, x_eq, r_sep, x_sep, i_conv = _fault_currents_ka(
+        ppci, ppci0, fault, prefault_v, r_fault_ohm, x_fault_ohm, injections)
 
     # An island of grid-forming PCS: an earth or line-to-line fault no more than their current limit allows,
     # as in the IEC study.
@@ -1147,13 +1202,17 @@ def _solve_network(
         from pandapower_electrisim import electrisim_pcs_1ph_limits
         caps = electrisim_pcs_1ph_limits(work, fault)
     buses: Dict[int, Tuple[float, float, float]] = {}
+    conv: Dict[int, float] = {}
     for pp_bus in work.bus.index:
         ppc_b = _ppc_bus(work, int(pp_bus))
         if ppc_b is None or ppc_b >= len(i_sym):
             continue
         i_b = float(i_sym[ppc_b])
-        if int(pp_bus) in caps:
-            i_b = min(i_b, caps[int(pp_bus)])
+        i_c = float(i_conv[ppc_b])
+        if int(pp_bus) in caps and i_b > caps[int(pp_bus)]:
+            i_c *= caps[int(pp_bus)] / i_b if i_b > 0 else 0.0
+            i_b = caps[int(pp_bus)]
+        conv[int(pp_bus)] = i_c
         buses[int(pp_bus)] = (i_b, float(r_eq[ppc_b]), float(x_eq[ppc_b]),
                               float(r_sep[ppc_b]), float(x_sep[ppc_b]))
 
@@ -1168,14 +1227,15 @@ def _solve_network(
                 if ppc_b is not None:
                     fault_ppc.append(ppc_b)
         i_f, i_t = _branch_currents_ka(
-            ppci, fault, prefault_v, r_fault_ohm, x_fault_ohm, fault_ppc_indices=fault_ppc
+            ppci, fault, prefault_v, r_fault_ohm, x_fault_ohm, fault_ppc_indices=fault_ppc,
+            injections=injections,
         )
         for element, target in (("line", lines), ("trafo", trafos)):
             for elm_idx, row in _ppci_branch_rows(work, ppci, element).items():
                 if row < len(i_f):
                     target[elm_idx] = (float(i_f[row]), float(i_t[row]))
 
-    return {"bus": buses, "line": lines, "trafo": trafos}
+    return {"bus": buses, "line": lines, "trafo": trafos, "bus_converter": conv, "converters_defaulted": defaulted}
 
 
 def _branch_result_rows(
@@ -1287,6 +1347,10 @@ def shortcircuit_ansi(net, in_data, in_data_full=None) -> str:
         xr_fc = _xr_ratio(r_fs, x_fs)
         xr_int = _xr_ratio(r_is, x_is)
 
+        # The converters' share has no DC offset: no asymmetry multiplier on it.
+        i_fc_conv = min(sol_first["bus_converter"].get(bi, 0.0), i_fc_sym)
+        i_int_conv = min(sol_int["bus_converter"].get(bi, 0.0), i_fc_int_sym)
+
         mf_peak = _peak_multiplier_remote(xr_fc, freq_hz)
         mf_int = _interrupting_multiplier_remote(xr_int, cp_cycles, freq_hz)
         s_factor = _symmetry_factor_s(cp_cycles, freq_hz)
@@ -1294,8 +1358,8 @@ def shortcircuit_ansi(net, in_data, in_data_full=None) -> str:
         # asymmetry, so only the excess counts; never credit below 1.0.
         mf_int_symm = max(1.0, mf_int / s_factor) if s_factor > 0 else mf_int
 
-        i_fc_peak = i_fc_sym * mf_peak
-        i_interrupting = i_fc_int_sym * mf_int_symm
+        i_fc_peak = (i_fc_sym - i_fc_conv) * mf_peak + i_fc_conv * math.sqrt(2.0)
+        i_interrupting = (i_fc_int_sym - i_int_conv) * mf_int_symm + i_int_conv
 
         vn = float(net.bus.at[bus_idx, "vn_kv"])
         br = {
@@ -1326,6 +1390,7 @@ def shortcircuit_ansi(net, in_data, in_data_full=None) -> str:
             "i_first_peak_ka": _clean(i_fc_peak),
             "i_interrupting_ka": _clean(i_interrupting),
             "i_steady_ka": _clean(i_steady),
+            "i_first_converter_ka": _clean(i_fc_conv),
             "xr_first": blank(xr_fc),
             "xr_interrupting": blank(xr_int),
             "rk_ohm": blank(r_ohm),
@@ -1343,6 +1408,18 @@ def shortcircuit_ansi(net, in_data, in_data_full=None) -> str:
         net, "trafo", ("hv_bus", "lv_bus"), ("i_hv_ka", "i_lv_ka"),
         sol_first, sol_int, sol_30, bus_results)
 
+    warnings = []
+    defaulted = sol_first.get("converters_defaulted") or []
+    if defaulted:
+        warnings.append(
+            f"{len(defaulted)} converter(s) with no fault-current limit (max_ik_ka) set: each counted at "
+            f"{CONVERTER_DEFAULT_K:g} x its rated current, or its own k, as in the IEC study. Set max_ik_ka "
+            "from the inverter's data sheet for its real limit: " + ", ".join(defaulted[:20])
+            + (" and more." if len(defaulted) > 20 else "."))
+    disclaimer = (
+        "ANSI/IEEE C37 is in beta. Engineering implementation for North American "
+        "studies — verify against utility requirements before using for equipment "
+        "ratings. Do not mix with IEC 60909-rated equipment without verification.")
     result = {
         "standard": "ANSI/IEEE C37",
         "beta": True,
@@ -1350,11 +1427,8 @@ def shortcircuit_ansi(net, in_data, in_data_full=None) -> str:
         "frequency_hz": freq_hz,
         "prefault_v_pu": prefault_v,
         "contact_parting_cycles": cp_cycles,
-        "disclaimer": (
-            "ANSI/IEEE C37 is in beta. Engineering implementation for North American "
-            "studies — verify against utility requirements before using for equipment "
-            "ratings. Do not mix with IEC 60909-rated equipment without verification."
-        ),
+        "disclaimer": disclaimer + ("" if not warnings else " " + " ".join(warnings)),
+        "warnings": warnings,
         "busbars": busbar_list,
         "device_duties": device_duties,
         "lines_sc": lines_sc,

@@ -540,7 +540,11 @@ def test_ansi_earth_faults_through_the_neutral_resistors(client):
     p['0'] = {**ANSI_PARAMS, 'fault_type': '1ph', 'frequency_hz': 60, 'user_email': 't@t'}
     rows = _by_label(p, _post(client, p)['busbars'])
     for bus in ('34.5 kV Bus 1', '34.5 kV Bus 2'):
-        assert 0.39 < rows[bus]['i_first_sym_ka'] < 34.5 / math.sqrt(3) / R_N, bus
+        # The resistor holds what the machines and the grid drive; the
+        # converters' current sources add theirs on top, as IEC 60909 adds them.
+        machines = rows[bus]['i_first_sym_ka'] - rows[bus]['i_first_converter_ka']
+        assert 0.39 < machines < 34.5 / math.sqrt(3) / R_N, bus
+        assert 0 < rows[bus]['i_first_converter_ka'] < 0.1 * machines, bus
     for bus in ('Substation BESS 0.69 kV', 'eSTATCOM 0.69 kV', 'Gas turbine 13.8 kV'):
         assert rows[bus]['i_first_sym_ka'] == pytest.approx(0.0, abs=1e-9), bus
         # No current, so no X/R or multiplying factor: an X/R of 48 beside 0 kA read as a fault.

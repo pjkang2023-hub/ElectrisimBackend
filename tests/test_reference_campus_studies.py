@@ -318,7 +318,12 @@ def test_ansi_earth_faults_through_the_neutral_resistors(client):
     p['0'] = {**ANSI_PARAMS, 'fault_type': '1ph', 'user_email': 't@t'}
     ansi = _by_label(p, _post(client, p)['busbars'])
     golden = _golden()['bus_sc_1ph_max']
-    assert 0.39 < ansi['Campus A 13.8 kV']['i_first_sym_ka'] < 13.8 / math.sqrt(3) / R_N_13
+    # The resistor holds what the machines and the grid drive; the converters'
+    # current sources add theirs on top, as IEC 60909 adds them.
+    a = ansi['Campus A 13.8 kV']
+    machines = a['i_first_sym_ka'] - a['i_first_converter_ka']
+    assert 0.39 < machines < 13.8 / math.sqrt(3) / R_N_13
+    assert 0 < a['i_first_converter_ka'] < 0.1 * machines
     assert ansi['35 kV Bus A']['i_first_sym_ka'] == pytest.approx(golden['BUS_A']['ikss_ka'] / 1.1, rel=0.08)
 
 
