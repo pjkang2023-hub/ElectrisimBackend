@@ -69,6 +69,8 @@ def _cap_at_converter_limits(net, ppci, ppci_0, buses, fault='1ph'):
 
 
 def install():
+    import sc_kappa
+    sc_kappa.install()     # IEC 60909 method C with every source's reactance at fc
     original = _calc_sc._calc_ikss_1ph
     if getattr(original, '_electrisim_iec_current_sources', False):
         return
