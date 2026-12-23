@@ -1647,8 +1647,10 @@ def test_drawn_diagram_motor_starting(client, quiet, grid):
     net.motor.at[m, 'in_service'] = False
     before = run(net).res_bus['vm_pu'].copy()
     s_mva = np.sqrt(3) * vn * i_start
-    pp.create_load(net, ids['bus'][motor['bus']], p_mw=s_mva * rx / np.sqrt(1 + rx * rx),
-                   q_mvar=s_mva / np.sqrt(1 + rx * rx), const_z_p_percent=100, const_z_q_percent=100)
+    # A shunt: a constant-impedance load would share pandapower's one voltage
+    # dependence per bus with the constant-power load beside it.
+    pp.create_shunt(net, ids['bus'][motor['bus']], p_mw=s_mva * rx / np.sqrt(1 + rx * rx),
+                    q_mvar=s_mva / np.sqrt(1 + rx * rx))
     during = run(net).res_bus['vm_pu']
     # The current the stalled motor draws at its dipped voltage.
     v_motor = during[ids['bus'][motor['bus']]]

@@ -109,3 +109,37 @@ def test_sources_are_behind_their_impedance_by_default():
     out = ms._steady_state_start(_net(4.0, s_sc=20.0), {"starting_method": "dol", "motor_ids": "all"}, {})
     assert out["summary"]["source_model"] == "behind_impedance"
     assert out["buses"][0]["vm_during"] < 0.95                   # the grid's own bus dips
+
+
+@pytest.mark.parametrize("p_sgen", [0.0, 0.6])
+def test_a_locked_rotor_beside_other_loads_is_its_own_impedance(p_sgen):
+    """
+    pandapower gives a bus one voltage dependence, the mean of its loads' by count, for all its demand (sgens too):
+    a constant-impedance locked rotor beside a constant-power load came out half of each. As a shunt it is its own.
+    By hand: the bus behind the line, V = E - Z conj(S_pq / V) - Z Y_lr V, iterated.
+    """
+    net = pp.create_empty_network(f_hz=60.0)
+    a, b = pp.create_bus(net, vn_kv=4.16, name="a"), pp.create_bus(net, vn_kv=4.16, name="b")
+    pp.create_ext_grid(net, a, vm_pu=1.0, name="grid", s_sc_max_mva=100.0, s_sc_min_mva=100.0, rx_max=0.1, rx_min=0.1)
+    pp.create_line_from_parameters(net, a, b, 1.0, 0.10, 0.60, 0.0, 1.0)
+    pp.create_motor(net, b, pn_mech_mw=500 * HP, cos_phi=0.85, efficiency_percent=94.0, loading_percent=80.0, name="pump",
+                    lrc_pu=5.0, rx=0.25, vn_kv=4.0, cos_phi_n=0.85, efficiency_n_percent=94.0)
+    pp.create_load(net, b, p_mw=1.5, q_mvar=0.7)
+    if p_sgen:
+        pp.create_sgen(net, b, p_mw=p_sgen, q_mvar=0.0)
+    out = _start(net, "fixed_voltage")
+
+    s_lr = 5 * 500 * HP / 0.94 / 0.85                                    # MVA at the motor's 4 kV
+    y = s_lr / 4.0 ** 2 * complex(0.25, -1) / math.hypot(0.25, 1)        # S, its locked-rotor admittance
+    z, s_pq = complex(0.10, 0.60), complex(1.5 - p_sgen, 0.7)
+    v = 4.16 + 0j                                                        # kV line-to-line; MVA / kV / ohm
+    for _ in range(200):
+        v = (4.16 - z * (s_pq / v).conjugate()) / (1 + z * y)
+    during = {r["name"]: r["vm_during"] for r in out["buses"]}
+    assert during["b"] == pytest.approx(abs(v) / 4.16, abs=1e-7)
+    (m,) = out["motors"]
+    assert m["p_start_mw"] == pytest.approx(y.real * abs(v) ** 2, rel=1e-5)
+    assert m["q_start_mvar"] == pytest.approx(-y.imag * abs(v) ** 2, rel=1e-5)
+    assert m["i_start_ka"] == pytest.approx(abs(y) * abs(v) / math.sqrt(3), rel=1e-5)
+    # Nothing of the start is left in the network.
+    assert net.shunt.empty and len(net.load) == 1 and bool(net.motor.in_service.all())
