@@ -1338,12 +1338,14 @@ def _emt_islanded_at_full_load(client, changes):
     p = _variant(_payload(), {'Gas turbine': {'in_service': 'false'}, **changes})
     p['0'] = {'typ': 'EmtStudy Parameters', 'user_email': 't@t', 'duration_ms': '300', 'frequency': '60',
               'time_step_us': '10', 'island_time_ms': '20', 'profile_start_s': '0.15'}
-    emt = _post(client, p)['emt']
+    out = _post(client, p)
+    emt = out['emt']
     conv = {c['label']: c for c in emt['converters']}
     blocked = {b['label']: b['t_ms'] for b in emt['converters_blocked']}
     lost = [l['label'] for l in emt['loads'] if l.get('t_lost_ms')]
     low = min(b['v_min_pu'] for b in emt['buses'] if b['label'].endswith('800 V'))
-    return conv, blocked, lost, low
+    knife_edge = any(w.startswith('Island: Substation BESS PCS 1') and 'knife-edge' in w for w in out['warnings'])
+    return conv, blocked, lost, low, knife_edge
 
 
 def test_emt_islanded_at_full_load_the_stores_cannot_carry_it(client):
@@ -1361,12 +1363,12 @@ def test_emt_islanded_at_full_load_the_stores_cannot_carry_it(client):
     hand-over. Frequency easing cannot help either: the voltage falls
     within some 10 ms, the rectifiers' PLLs reading 52-56 Hz from it.
     """
-    conv, blocked, lost, low = _emt_islanded_at_full_load(client, {r: _UV_EASING for r in _LINEUP_RECTIFIERS})
+    conv, blocked, lost, low, knife_edge = _emt_islanded_at_full_load(client, {r: _UV_EASING for r in _LINEUP_RECTIFIERS})
     rect = conv['Lineup A rectifier 1']
     assert 20 < rect['uv_eased_at_ms'] < 25 and rect['ease_min_pu'] == pytest.approx(0.1)
     assert all(40 < blocked[f'Lineup A rectifier {k}'] < 60 for k in (1, 2, 3, 4)), blocked
     assert len(lost) > 20 and low < 0.3
-    conv, blocked, lost, low = _emt_islanded_at_full_load(
+    conv, blocked, lost, low, knife_edge = _emt_islanded_at_full_load(
         client, {r: {**_UV_EASING, 'uv_floor_pu': '0.5'} for r in _LINEUP_RECTIFIERS})
     assert 80 < blocked['eSTATCOM'] < 120
     assert all(blocked[f'Lineup A rectifier {k}'] > blocked['eSTATCOM'] for k in (1, 2, 3, 4)), blocked
@@ -1378,29 +1380,39 @@ def test_emt_variant_bus_stores_carry_the_island_when_the_rectifiers_hand_over(c
     The same island with the 20c variant's bus stores - converters of 7 MW
     (6 MW in Hall B). Holding their 800 V, the rectifiers keep drawing: the
     BESS PCS sit at their current limit for some 0.2 s, Hall B's SSTs block
-    at 47 ms and the 800 V buses fall to 0.915 pu - the racks ride through
-    on the stores' droop. Backing off at once on the voltage's dip (0.85 pu,
+    at 47 ms and the 800 V buses fall to 0.91-0.95 pu - the racks ride
+    through on the stores' droop. Backing off at once on the voltage's dip (0.85 pu,
     to 0.1 of their rating), the rectifiers hand their lineups to the stores
     within 3 ms: the BESS are at their limit for 11 ms, the 800 V holds at
     0.95 pu, and Hall B's SSTs - which do not ease - run on until the
     eSTATCOM empties at 140 ms, its stores then carrying it. No rack is lost
-    either way. Easing by frequency (59.5 to 59.0 Hz) engages too, later.
+    either way. Easing by frequency (59.5 to 59.0 Hz) engages too, later, and
+    is marginal: the BESS at their limit for some 180 ms, the 800 V falls to
+    0.79-0.87 pu and a rack may be lost.
+
+    With the BESS at their limit that long the outcome is on a knife-edge,
+    and the study warns so: the number of BLAS threads, or a store's rating
+    changed by a few parts in 10^9, moves the dips and the trips. The limits
+    here span what ten such runs gave each way (0.915-0.941 pu holding,
+    0.790-0.871 pu easing by frequency, a rack lost in three); backing off on
+    the voltage gave 0.9534 pu in all four of its runs.
     """
     big = {f'{s} converter': {'rated_mw': '6' if s.startswith('Hall B') else '7'} for s in _BUS_STORES}
-    conv, blocked, lost, low = _emt_islanded_at_full_load(client, big)
-    assert not lost and 0.9 < low < 0.93
+    conv, blocked, lost, low, knife_edge = _emt_islanded_at_full_load(client, big)
+    assert not lost and 0.89 < low < 0.95 and knife_edge
     assert conv['Substation BESS PCS 1']['limited_ms'] > 150
     assert blocked['Hall B SST 1 rectifier'] < 60
     assert 'eased_ms' not in conv['Lineup A rectifier 1']
-    conv, blocked, lost, low = _emt_islanded_at_full_load(client, {**big, **{r: _UV_EASING for r in _LINEUP_RECTIFIERS}})
-    assert not lost and low > 0.95
+    conv, blocked, lost, low, knife_edge = _emt_islanded_at_full_load(client, {**big, **{r: _UV_EASING for r in _LINEUP_RECTIFIERS}})
+    assert not lost and low > 0.95 and not knife_edge
     assert conv['Substation BESS PCS 1']['limited_ms'] < 30
     assert 20 < conv['Lineup A rectifier 1']['uv_eased_at_ms'] < 25
     assert blocked['Hall B SST 1 rectifier'] > blocked['eSTATCOM'] > 120
-    conv, blocked, lost, low = _emt_islanded_at_full_load(
+    conv, blocked, lost, low, knife_edge = _emt_islanded_at_full_load(
         client, {**big, **{r: {'ease_f_start_hz': '59.5', 'ease_f_end_hz': '59.0'} for r in _LINEUP_RECTIFIERS}})
     rect = conv['Lineup A rectifier 1']
-    assert not lost and rect['eased_ms'] > 0 and rect['pll_f_min_hz'] < 59.5
+    assert rect['eased_ms'] > 0 and rect['pll_f_min_hz'] < 59.5
+    assert len(lost) <= 2 and 0.75 < low < 0.9 and knife_edge
 
 
 def test_emt_ssts_hand_over_to_their_stores(client):
@@ -1418,14 +1430,14 @@ def test_emt_ssts_hand_over_to_their_stores(client):
     """
     ssts = {s: _UV_EASING for s in _HALL_B_SSTS}
     big = {f'{s} converter': {'rated_mw': '6' if s.startswith('Hall B') else '7'} for s in _BUS_STORES}
-    conv, blocked, lost, low = _emt_islanded_at_full_load(
+    conv, blocked, lost, low, knife_edge = _emt_islanded_at_full_load(
         client, {**big, **{r: _UV_EASING for r in _LINEUP_RECTIFIERS}, **ssts})
     assert not lost and low > 0.955
     assert [k for k in blocked if k.startswith('Hall B')] == [] and blocked['eSTATCOM'] > 120
     assert 20 < conv['Hall B SST 1 rectifier']['uv_eased_at_ms'] < 25
     dcdc = conv['Hall B SST 1 DC/DC']
     assert dcdc['eased_ms'] > 200 and dcdc['ease_min_pu'] == pytest.approx(0.1)
-    conv, blocked, lost, low = _emt_islanded_at_full_load(client, ssts)
+    conv, blocked, lost, low, knife_edge = _emt_islanded_at_full_load(client, ssts)
     assert all(25 < blocked[f'{s} DC/DC'] < 40 for s in _HALL_B_SSTS) and len(lost) > 20
 
 

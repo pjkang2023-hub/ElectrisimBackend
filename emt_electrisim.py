@@ -1044,6 +1044,32 @@ def _hold_slack_angles(net):
                 net.res_bus.at[k, 'va_degree'] = float(net.res_bus.at[k, 'va_degree']) + d
 
 
+# How long an island's grid-forming converters may sit at their current limit before the outcome is taken as sensitive.
+# From the AI factory's campus on its own stores: at their limit for 11 ms, the runs agreed whatever was changed; for
+# 180-210 ms, a store's rating changed by a few parts in 10^9 moved the 800 V dips and the order of the trips.
+ISLAND_LIMIT_WARN_S = 0.05
+
+
+def _island_at_limit_warning(vscs, islanded, machines):
+    """
+    A warning where an island without a generator had its grid-forming
+    converters at their current limit for longer than ISLAND_LIMIT_WARN_S, or
+    None: nothing holds the AC voltage firmly then, and what trips first can
+    turn on differences as small as rounding.
+    """
+    if not islanded or machines:
+        return None
+    held = [c for c in vscs if getattr(c, 'control_mode', None) == 'grid_forming' and c.limited_time > ISLAND_LIMIT_WARN_S]
+    if not held:
+        return None
+    longest = max(c.limited_time for c in held) * 1e3
+    return (f"Island: {', '.join(c.label for c in held)} at the current limit for up to {longest:.0f} ms, with no generator to "
+            'hold the AC voltage. The result may be on a knife-edge: very small changes in the inputs or the time step can '
+            'change how deep the voltages dip and which converter or load trips first, and when. Take those as indicative: '
+            'repeat the study with a slightly different rating or time step, and look for a design that keeps the '
+            'grid-forming converters off their limit.')
+
+
 def emt_study(net, params, in_data=None):
     params = params or {}
     warnings_out = []
@@ -1402,6 +1428,12 @@ def emt_study(net, params, in_data=None):
     if b.blockers and any(blk['t'] is not None for blk in b.blockers):
         names = ', '.join(blk['label'] for blk in b.blockers if blk['t'] is not None)
         warnings_out.append(f'Blocked on undervoltage: {names}.')
+    opened = b.ac.island is not None and any(x is not None for x in b.ac.island['opened'])
+    islanded = opened or not (len(net.ext_grid) and net.ext_grid['in_service'].astype(bool).any())
+    generators = bool(len(net.gen)) and any(bool(net.gen.at[i, 'in_service']) and ('gen', i) not in b.ac.skip for i in net.gen.index)
+    at_limit = _island_at_limit_warning(b.vscs, islanded, generators)
+    if at_limit:
+        warnings_out.append(at_limit)
     return json.dumps({'emt': result, 'warnings': warnings_out})
 
 
