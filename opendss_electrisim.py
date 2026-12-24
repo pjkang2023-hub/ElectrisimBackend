@@ -10,6 +10,7 @@ import threading
 
 from storage_q_capability import (
     resolve_storage_pq,
+    storage_rating_warning,
     interp_storage_pq_limits,
     _truthy as _storage_qcap_truthy,
 )
@@ -351,6 +352,8 @@ def _opendss_angle_frame(dss_mod, execute_dss_command=None):
         if not dss_mod.CktElement.Enabled():
             continue
         buses = [bus_of(x) for x in dss_mod.CktElement.BusNames() or []]
+        if cls == 'line' and any(dss_mod.CktElement.IsOpen(t, 1) for t in (1, 2)):
+            continue
         if cls == 'transformer':
             dss_mod.Transformers.Name(full.split('.', 1)[1])
             windings = []
@@ -891,7 +894,8 @@ def _reset_opendss_warnings():
 def _opendss_warn(message):
     """Log a warning and collect it for the frontend response."""
     print(f"[OpenDSS] WARNING: {message}")
-    _opendss_warnings.append(message)
+    if message not in _opendss_warnings:        # a rebuilt circuit says it again
+        _opendss_warnings.append(message)
 
 
 # Per-shunt metadata (step table, discrete voltage control) filled while creating reactors.
@@ -1154,7 +1158,10 @@ def _opendss_apply_discrete_shunt_control(dss_mod, execute_dss_command, BusbarsD
 
 
 def _opendss_circuit_has_usable_solution(dss_mod):
-    """Finite slack power and finite voltages (Newton can miss Converged() at MaxIterations)."""
+    """
+    Finite slack power and finite voltages, not all zero (Newton can miss
+    Converged() at MaxIterations; a dead source converges, at 0 V everywhere).
+    """
     try:
         total = dss_mod.Circuit.TotalPower()
         if not total or not math.isfinite(float(total[0])):
@@ -1167,7 +1174,7 @@ def _opendss_circuit_has_usable_solution(dss_mod):
                 return False
             if not math.isfinite(float(v[0])):
                 return False
-        return True
+        return any(float(v) > 0 for v in dss_mod.Circuit.AllBusVMag())
     except Exception:
         return False
 
@@ -1284,8 +1291,7 @@ def _opendss_pv_q_loop(dss_mod, execute_dss_command, generators_dict, tol_pu=1e-
                 'bus': dss_mod.CktElement.BusNames()[0].split('.')[0],
                 'vset': float(dss_mod.Properties.Value('Vpu') or 1.0),
                 'u': kvar,
-                # No Q limits, as pandapower's load flow (enforce_q_lims off): the
-                # Maxkvar/Minkvar built for Model 3 are a stand-in, not the unit's limits.
+                # No Q limits, as pandapower's load flow (enforce_q_lims off).
                 'umax': float('inf'),
                 'umin': float('-inf'),
                 'step': max(abs(kva) * 0.02, abs(kvar) * 0.05, 1000.0),
@@ -2203,7 +2209,8 @@ def create_other_elements(in_data, dss, BusbarsDictVoltage, BusbarsDictConnectio
             element_type = element_data.get('typ', '')
             if not element_type.startswith("Switch"):
                 continue
-            create_switch_element(dss, element_data, LinesDict, TransformersDict, BusbarsDictConnectionToName, execute_dss_command)
+            create_switch_element(dss, element_data, LinesDict, TransformersDict, BusbarsDictConnectionToName, execute_dss_command,
+                                  Transformers3WDict)
         except ValueError as ve:
             raise
         except Exception as e:
@@ -2744,58 +2751,69 @@ def _resolve_in_dict(key, d):
     return None
 
 
-def create_switch_element(dss, element_data, LinesDict, TransformersDict, BusbarsDictConnectionToName, execute_dss_command=None):
-    """Create/open switch in OpenDSS.
-    et='l': open/close Line via Bus2=__opened__...; et='t': Transformer.Enabled=no/yes;
-    et='b': bus-bus switch as Reactor (R=0.001 closed, R=1e8 open); et='t3' not supported (no 3w in OpenDSS)."""
-    def run(cmd):
-        if execute_dss_command:
-            execute_dss_command(cmd)
-        else:
-            dss.Text.Command(cmd)
-    
-    element_name = _sanitize_opendss_name(element_data.get('element', ''))
-    switch_name = _sanitize_opendss_name(element_data.get('name', 'Switch'))
+def create_switch_element(dss, element_data, LinesDict, TransformersDict, BusbarsDictConnectionToName, execute_dss_command=None,
+                          Transformers3WDict=None):
+    """
+    A switch in OpenDSS. An open one at a line or a three-winding transformer
+    opens the terminal it sits on (the bus keeps its name, and the line's
+    charging stays on at the other end); at a two-winding transformer it takes
+    the transformer out, as pandapower does; between buses it is a reactor
+    (0.001 ohm closed, 1e8 ohm open). A closed one leaves its element as it is:
+    another switch may hold it open, or it may be out of service. What could
+    not be done is said in the warnings.
+    """
+    run = execute_dss_command or dss.Text.Command
+    label = element_data.get('userFriendlyName') or element_data.get('name') or 'Switch'
     closed = element_data.get('closed', True)
     if isinstance(closed, str):
-        closed = closed.lower() not in ('false', 'no', '0', 'open')
-    et = str(element_data.get('et', 'l')).lower()
-    
-    if et in ('l', 'line'):
-        line_name = _resolve_in_dict(element_data.get('element', ''), LinesDict)
-        if line_name is not None:
-            try:
-                dss.Circuit.SetActiveElement(f'Line.{line_name}')
-                if dss.ActiveElement.Name() == line_name:
-                    bus2 = dss.CktElement.BusNames()[1] if len(dss.CktElement.BusNames()) > 1 else ''
-                    if closed:
-                        if bus2.startswith('__opened__'):
-                            run(f'Line.{line_name}.Bus2={bus2.replace("__opened__", "")}')
-                    else:
-                        if not bus2.startswith('__opened__'):
-                            run(f'Line.{line_name}.Bus2=__opened__{bus2}')
-            except Exception:
-                pass
-    elif et in ('t', 'trafo', 'transformer'):
-        trafo_name = _resolve_in_dict(element_data.get('element', ''), TransformersDict)
-        if trafo_name is not None:
-            try:
-                run(f'Transformer.{trafo_name}.enabled={"yes" if closed else "no"}')
-            except Exception:
-                pass
-    elif et == 'b':
-        bus1_ref = element_data.get('bus')
-        bus2_ref = element_data.get('element')
-        if bus1_ref and bus2_ref:
-            bus1 = (BusbarsDictConnectionToName.get(bus1_ref) or BusbarsDictConnectionToName.get((bus1_ref or '').replace('#', '_')) or
-                    BusbarsDictConnectionToName.get((bus1_ref or '').replace('_', '#')) or _sanitize_opendss_name(bus1_ref))
-            bus2 = (BusbarsDictConnectionToName.get(bus2_ref) or BusbarsDictConnectionToName.get((bus2_ref or '').replace('#', '_')) or
-                    BusbarsDictConnectionToName.get((bus2_ref or '').replace('_', '#')) or _sanitize_opendss_name(bus2_ref))
-            r_ohm = 0.001 if closed else 1e8
-            try:
-                run(f'New Reactor.{switch_name} phases=3 Bus1={bus1} Bus2={bus2} R={r_ohm} X=0')
-            except Exception:
-                pass
+        closed = closed.strip().lower() not in ('false', 'no', '0', 'open')
+    et = str(element_data.get('et') or 'l').strip().lower()
+
+    def bus_name(ref):
+        ref = str(ref or '')
+        for key in (ref, ref.replace('#', '_'), ref.replace('_', '#')):
+            if BusbarsDictConnectionToName.get(key):
+                return BusbarsDictConnectionToName[key]
+        return _sanitize_opendss_name(ref)
+
+    def open_terminal(element, name):
+        """Open the terminal at the switch's bus, or the last one where it is at none of them."""
+        dss.Circuit.SetActiveElement(f'{element}.{name}')
+        if dss.CktElement.Name().lower() != f'{element}.{name}'.lower():
+            raise RuntimeError(f'{element} {name} is not in the circuit')
+        buses = [str(b).split('.')[0].lower() for b in dss.CktElement.BusNames()]
+        at = bus_name(element_data.get('bus')).lower()
+        if at not in buses:
+            _opendss_warn(f"Switch '{label}' is at neither end of the element it opens: its second end is opened.")
+        run(f'Open {element}.{name} {buses.index(at) + 1 if at in buses else 2}')
+
+    try:
+        if et == 'b':
+            if element_data.get('bus') and element_data.get('element'):
+                run(f"New Reactor.{_sanitize_opendss_name(element_data.get('name', 'Switch'))} phases=3 "
+                    f"Bus1={bus_name(element_data['bus'])} Bus2={bus_name(element_data['element'])} "
+                    f"R={0.001 if closed else 1e8} X=0")
+            return
+        if closed:
+            return
+        if et in ('l', 'line'):
+            kind, known = 'Line', LinesDict
+        elif et in ('t', 'trafo', 'transformer'):
+            kind, known = 'Transformer', TransformersDict
+        elif et in ('t3', 'trafo3w', 'trafo3winding'):
+            kind, known = 'Transformer', Transformers3WDict or {}
+        else:
+            raise RuntimeError(f'its kind of element, {et}, is not known')
+        name = _resolve_in_dict(element_data.get('element', ''), known)
+        if name is None:
+            raise RuntimeError('the element it opens is not in the OpenDSS circuit')
+        if kind == 'Transformer' and known is TransformersDict:
+            run(f'Transformer.{name}.enabled=no')
+        else:
+            open_terminal(kind, name)
+    except Exception as e:
+        _opendss_warn(f"{'Closed' if closed else 'Open'} switch '{label}' could not be set in OpenDSS, "
+                      f"so this result is without it: {e}")
 
 
 # Built-in harmonic spectra (IEEE benchmark, harmonicscelsorocha)
@@ -3262,6 +3280,9 @@ def create_static_generator_element(dss, element_data, element_name, element_id,
             pass
     else:
         pass
+GENERATOR_NO_Q_LIMIT_KVAR = 1e8
+
+
 def create_generator_element(dss, element_data, element_name, element_id, BusbarsDictVoltage, BusbarsDictConnectionToName, GeneratorsDict, GeneratorsDictId, created_elements, execute_dss_command=None,
                              conn='delta'):
     """Create a generator element in OpenDSS"""
@@ -3313,14 +3334,15 @@ def create_generator_element(dss, element_data, element_name, element_id, Busbar
             # regulates phase-to-ground, and on a bus with no other ground - the
             # delta side of a gas turbine's YNd step-up - its correction went
             # into the zero sequence: 52 pu V0, V1 unmoved, no convergence.
-            q_abs_sync = abs(float(q_kvar))
-            maxkvar_sync = max(q_abs_sync * 2.0, 10000.0)
+            # Maxkvar/Minkvar out of reach: the load flow puts no Q limit on a
+            # generator, and OpenDSS's own default (2 x kvar) let CIGRE HV's
+            # bus 11 sag to 0.987 pu at a 1.03 pu set-point without a word.
             # Vpu is Model 3's voltage setpoint. Without it every generator held
             # its bus at 1.0 pu whatever vm_pu the diagram gave.
             gen_cmd = (
                 f"New Generator.{element_name} Bus1={bus_name} kV={bus_voltage} "
                 f"kW={p_kw} kvar={q_kvar} Model=3 Vpu={vm_pu} PF={cos_phi} conn={conn} "
-                f"Vminpu=0.5 Vmaxpu=2.0 Maxkvar={maxkvar_sync:.3f} Minkvar={-maxkvar_sync:.3f}"
+                f"Vminpu=0.5 Vmaxpu=2.0 Maxkvar={GENERATOR_NO_Q_LIMIT_KVAR:.0f} Minkvar={-GENERATOR_NO_Q_LIMIT_KVAR:.0f}"
             )
             
             # Add fault study parameters if provided (sub-transient reactance/resistance)
@@ -4516,6 +4538,9 @@ def create_storage_element(dss, element_data, element_name, element_id, BusbarsD
             # P–Q capability curve, setpoint mode, and kVA priority (Electrisim convention)
             try:
                 p_mw, q_mvar, _, _ = resolve_storage_pq(element_data)
+                note = storage_rating_warning(element_data)
+                if note:
+                    _opendss_warn(note)
             except Exception:
                 pass
             
@@ -5342,8 +5367,9 @@ def shortcircuit(in_data, frequency=50, fault_type='3ph', export_open_dss_result
             except Exception:
                 pass
             execute_dss_command('clear')
-            execute_dss_command(_new_circuit_command(ext_scan))
+            # Before the circuit, whose source takes the frequency set then: after it, the first run gave 0 V.
             execute_dss_command(f'set DefaultBaseFrequency={f}')
+            execute_dss_command(_new_circuit_command(ext_scan))
 
             try:
                 BusbarsDictVoltage, BusbarsDictConnectionToName = create_busbars(
@@ -5732,8 +5758,9 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                 monte_carlo_converged_count = 0
 
         execute_dss_command('clear')
-        execute_dss_command(_new_circuit_command(ext_scan))
+        # Before the circuit, whose source takes the frequency set then: after it, the first run gave 0 V.
         execute_dss_command(f'set DefaultBaseFrequency={f}')
+        execute_dss_command(_new_circuit_command(ext_scan))
         execute_dss_command(f'set Mode={mode}')
         execute_dss_command(f"set Algorithm={plan['algorithm']}")
         execute_dss_command(f'set LoadModel={loadmodel}')
@@ -7293,8 +7320,9 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
     for plan in harmonic_plans:
         opendss_commands.clear()
         execute_dss_command('clear')
-        execute_dss_command(_new_circuit_command(ext_scan))
+        # Before the circuit, whose source takes the frequency set then: after it, the first run gave 0 V.
         execute_dss_command(f'set DefaultBaseFrequency={f}')
+        execute_dss_command(_new_circuit_command(ext_scan))
         execute_dss_command(f'set Mode={mode}')
         execute_dss_command(f"set Algorithm={plan['algorithm']}")
         execute_dss_command(f'set LoadModel={loadmodel}')
@@ -7789,6 +7817,8 @@ def _dg_collect_metrics(dss, BusbarsDictConnectionToName, LinesDict, LinesDictId
                 if not mags:
                     continue
                 v_pu = (sum(mags) / len(mags)) / (kv_base * 1000.0)
+                if v_pu < 1e-3:        # cut off by an open switch, not at a low voltage
+                    continue
                 bus_metrics.append({'name': bus_name, 'vm_pu': float(v_pu)})
             except Exception:
                 continue
@@ -8013,8 +8043,9 @@ def _dg_build_and_solve(in_data, frequency, controlmode='Time'):
                 dss.Basic.ClearAll()
             except Exception:
                 pass
-            execute_dss_command(_new_circuit_command(ext_scan) if ext_scan else 'New Circuit.ElectrisimDG basefreq={}'.format(f))
+            # Before the circuit, whose source takes the frequency set then: after it, the first run gave 0 V.
             execute_dss_command(f'set DefaultBaseFrequency={f}')
+            execute_dss_command(_new_circuit_command(ext_scan) if ext_scan else 'New Circuit.ElectrisimDG basefreq={}'.format(f))
             BusbarsDictVoltage, BusbarsDictConnectionToName = create_busbars(work, dss, False, opendss_commands)
             element_dicts = create_other_elements(
                 work, dss, BusbarsDictVoltage, BusbarsDictConnectionToName, False, opendss_commands, execute_dss_command)
@@ -8128,6 +8159,7 @@ def dg_interconnection_screening(in_data, params):
     result_base = _dg_build_and_solve(clean, frequency, controlmode='Static')
     if not result_base.get('ok'):
         return json.dumps({'error': True, 'message': result_base.get('error', 'Circuit build failed')})
+    warnings += _opendss_warnings
 
     checks, overall, limiting = _dg_evaluate_checks(
         result_base['bus_metrics'], result_base['line_metrics'], result_base['source_p_kw'],
