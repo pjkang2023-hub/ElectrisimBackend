@@ -585,7 +585,9 @@ def test_dc_fault_on_a_lineup_bus_the_diodes_block(client):
     behind = sum(c['at_peak_ka'] for (k, n), c in contrib.items() if n.startswith('Rack A1'))
     assert abs(behind) < 1e-3 * f['ip_ka']
     bridges = [c['ik_ka'] for c in rect if 'diodes' in c['kind']]
-    assert f['ik_ka'] == pytest.approx(sum(bridges), rel=0.01) and 100 < f['ik_ka'] < 120
+    assert f['ik_ka'] == pytest.approx(sum(bridges), rel=0.01)
+    # The four share the lineup's 480 V source: an independent circuit gives 71.25 kA, and 110 kA with a source each.
+    assert f['ik_ka'] == pytest.approx(71.25, rel=0.01)
 
 
 def test_dc_fault_on_the_catcher_bus(client):
