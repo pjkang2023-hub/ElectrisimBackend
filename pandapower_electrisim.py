@@ -6257,6 +6257,18 @@ def apply_sgen_q_setpoint_from_curve(net, in_data):
         print(f"Applied Q setpoint from capability curve for {applied} static generator(s).")
 
 
+def _electrisim_sgen_is_current_source(el):
+    """
+    Whether a static generator feeds a fault as a current source (k In). The frontend sends the flag as text, and the
+    text 'false' counted as true: an 'async' machine then gave its own impedance's current and k In besides. A full
+    converter ('current_source') is one by its type, whatever the flag: many drawings carry 'false' there, and without
+    it such a unit would feed the fault nothing at all.
+    """
+    if str(el.get('generator_type') or 'current_source').strip().lower() not in ('async', 'async_doubly_fed'):
+        return True
+    return str(el.get('current_source')).strip().lower() not in ('false', '0', '0.0', 'no', 'off')
+
+
 def _electrisim_enforce_q_lims_kw(net):
     """Keyword args for pp.runpp when static generator Q capability curves are present."""
     return {'enforce_q_lims': bool(getattr(net, '_electrisim_enforce_q_lims', False))}
@@ -7382,7 +7394,7 @@ def create_other_elements(in_data,net,x, Busbars):
             )
             pp.create_sgen(net, bus=bus_idx, name=in_data[x]['name'], id=in_data[x]['id'], p_mw=safe_float(in_data[x]['p_mw']), q_mvar=safe_float(in_data[x]['q_mvar']), sn_mva=safe_float(in_data[x]['sn_mva']), scaling=safe_float(in_data[x].get('scaling'), 1.0), type=in_data[x]['type'],
                            k=safe_float(in_data[x].get('k'), 0.0) if safe_float(in_data[x].get('k'), 0.0) > 0 else 1.1,
-                           rx=safe_float(in_data[x]['rx']), generator_type=in_data[x]['generator_type'], lrc_pu=safe_float(in_data[x]['lrc_pu']), max_ik_ka=safe_float(in_data[x]['max_ik_ka']), current_source=in_data[x]['current_source'], kappa = 1.5, in_service=in_service,
+                           rx=safe_float(in_data[x]['rx']), generator_type=in_data[x]['generator_type'], lrc_pu=safe_float(in_data[x]['lrc_pu']), max_ik_ka=safe_float(in_data[x]['max_ik_ka']), current_source=_electrisim_sgen_is_current_source(in_data[x]), kappa = 1.5, in_service=in_service,
                            **_sgen_opf)
             
             # Store user-friendly name for static generator

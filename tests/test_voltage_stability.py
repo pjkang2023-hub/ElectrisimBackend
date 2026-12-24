@@ -137,3 +137,52 @@ def test_a_generator_at_its_reactive_limit_brings_the_nose_in(client, quiet):
         c = 2.0 * q * X - KV ** 2
         lo, hi = (p, hi) if c * c - 4.0 * X * X * (p * p + q * q) >= 0 else (lo, p)
     assert held['nose']['p_total_mw'] == pytest.approx(lo, rel=0.005)
+
+
+def test_the_lower_branch_goes_on_to_its_floor_in_fine_steps(client, quiet):
+    """The nose found lies a little below the true one, and past it the load factor a little above the nose found:
+    the search, held at the nose found, stopped at the first point or before it."""
+    r = _post(client, quiet, _system(20.0, 4.0, curve='pv', step=0.1, tolerance=0.002, lower_v_step_pu=0.005, lower_v_min_pu=0.45))
+    low = r['lower_branch']
+    b = next(x for x in low['buses'] if x['name'] == 'B')['vm_pu']
+    assert len(b) >= 15 and b[-1] < 0.46, low['stopped']
+    for p, v in zip(low['p_total_mw'], b):
+        root = _lower_root(p, 0.2 * p)
+        if root is not None and v < b[0] - 0.05:              # at the nose itself both roots are one
+            assert v * KV == pytest.approx(root, rel=0.005), v
+
+
+def _three_buses(**params):
+    """Grid - A - B (a machine of 10 Mvar at most) - C (the load)."""
+    request = _with_gen(_system(20.0, 4.0, **params), 10.0)
+    request['7'] = _bus('c', KV)
+    request['8'] = {**request['4'], 'name': 'bc', 'id': 'cell-bc', 'busFrom': 'b', 'busTo': 'c', 'x_ohm_per_km': '5'}
+    request['5'] = {**request['5'], 'bus': 'c'}
+    return request
+
+
+def test_the_qv_margin_holds_the_generators_reactive_limits(client, quiet):
+    """At its limit through the minimum, the machine at B is a fixed 10 Mvar: the same margin as with 10 Mvar less load there."""
+    held = _post(client, quiet, _three_buses(curve='qv', qv_bus='c'))
+    free = _post(client, quiet, _three_buses(curve='qv', qv_bus='c', q_limits='false'))
+    fixed = _three_buses(curve='qv', qv_bus='c')
+    fixed['6'] = {**fixed['5'], 'name': 'q', 'id': 'cell-q', 'bus': 'b', 'p_mw': '0', 'q_mvar': '-10'}
+    exact = _post(client, quiet, fixed)
+    assert held['q_limits'] is True and free['q_limits'] is False
+    assert held['reactive_margin_mvar'] == pytest.approx(exact['reactive_margin_mvar'], abs=0.01)
+    assert free['reactive_margin_mvar'] > 1.2 * held['reactive_margin_mvar']
+    assert [(x['generator'], x['limit']) for x in held['limited']][-1] == ('G', 'max') and free['limited'] == []
+
+
+def test_a_qv_bus_with_a_machine_of_its_own(client, quiet):
+    """The machine at the bus gives its 10 Mvar first: the margin is the bus's own and 10 Mvar."""
+    bare = _post(client, quiet, _system(20.0, 4.0, curve='qv', qv_bus='b'))
+    own = _post(client, quiet, _with_gen(_system(20.0, 4.0, curve='qv', qv_bus='b'), 10.0))
+    assert own['reactive_margin_mvar'] == pytest.approx(bare['reactive_margin_mvar'] + 10.0, abs=0.01)
+
+
+def test_machines_sharing_a_name_are_each_listed_at_their_limits(client, quiet):
+    request = _three_buses(curve='pv', step=0.25, lower_branch='false')
+    request['9'] = {**request['6'], 'name': 'g2', 'id': 'cell-g2', 'bus': 'c'}
+    r = _post(client, quiet, request)
+    assert sorted(x['generator'] for x in r['q_limited']) == ['G at B', 'G at C']

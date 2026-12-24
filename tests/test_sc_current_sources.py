@@ -67,3 +67,46 @@ def test_install_is_idempotent():
     first = calc._calc_ikss_1ph
     sc_current_sources.install()
     assert calc._calc_ikss_1ph is first and getattr(first, '_electrisim_iec_current_sources', False)
+
+
+# --- asynchronous static generators ---------------------------------------------------------------
+
+def _bus_with(gen=False, **sgens):
+    """A 20 kV bus on a grid through 2 km of cable, a synchronous generator there or not, and static generators by type."""
+    net = pp.create_empty_network()
+    g, b = pp.create_bus(net, 20), pp.create_bus(net, 20)
+    pp.create_ext_grid(net, g, s_sc_max_mva=300, rx_max=0.1)
+    pp.create_line_from_parameters(net, g, b, 2, 0.1, 0.12, 0, 0.4, endtemp_degree=80)
+    if gen:
+        pp.create_gen(net, b, 5, vn_kv=20, sn_mva=20, xdss_pu=0.2, cos_phi=0.8, rdss_ohm=0.1)
+    for kind in sgens:
+        pp.create_sgen(net, b, 4, sn_mva=5, k=1.2, rx=0.1, generator_type=kind, lrc_pu=5, max_ik_ka=1.0, kappa=1.5, current_source=False)
+    return net, b
+
+
+def _z(net, bus):
+    sc.calc_sc(net, fault='3ph', case='max', bus=bus, branch_results=False)
+    return complex(net.res_bus_sc.at[bus, 'rk_ohm'], net.res_bus_sc.at[bus, 'xk_ohm'])
+
+
+@pytest.mark.parametrize('kind', ['async', 'async_doubly_fed'])
+def test_an_async_unit_adds_to_the_generator_on_its_bus(kind):
+    """Impedances in parallel at the fault: pandapower wrote the unit's over the generator's."""
+    y = {(gen, unit): 1 / _z(*_bus_with(gen, **({kind: 1} if unit else {}))) for gen in (False, True) for unit in (False, True)}
+    unit = y[False, True] - y[False, False]
+    assert abs(unit) > 0.02
+    assert abs((y[True, True] - y[True, False]) - unit) < 1e-6 * abs(unit)
+
+
+def test_async_and_doubly_fed_units_on_one_bus_both_count():
+    y0, a, d, both = (1 / _z(*_bus_with(False, **k)) for k in ({}, {'async': 1}, {'async_doubly_fed': 1}, {'async': 1, 'async_doubly_fed': 1}))
+    assert abs((both - y0) - ((a - y0) + (d - y0))) < 1e-6 * abs(both)
+
+
+@pytest.mark.parametrize('kind, flag, expected', [('async', 'false', False), ('async', False, False), ('async', 'true', True), ('async', True, True),
+                                                  ('async_doubly_fed', 'false', False), ('async', None, True), ('current_source', 'false', True),
+                                                  ('current_source', 'true', True), (None, 'false', True)])
+def test_the_current_source_flag_as_the_drawing_sends_it(kind, flag, expected):
+    """Text 'false' counted as true. A full converter stays a current source whatever its flag: many drawings carry 'false'."""
+    import pandapower_electrisim as pe
+    assert pe._electrisim_sgen_is_current_source({'generator_type': kind, 'current_source': flag}) is expected

@@ -10,7 +10,7 @@ set power unless scale_gens, so the slack bus takes the rise.
 Its lower branch (lower_branch, on unless 'false'), past the nose: the load factor no longer
 fixes a point there, so the weakest bus's voltage does - a generator of no power holds it, as the
 QV curve's does, stepped down from the nose by lower_v_step_pu, and the load factor is the one at
-which that generator gives no reactive power (found by secant), where the network's own solution
+which that generator gives no reactive power (found by secant, then bisection), where the network's own solution
 has that voltage. It stops at lambda_lower_min (0.3 by default) or lower_v_min_pu (0.3).
 
 Generators' reactive limits (min_q_mvar, max_q_mvar) are held unless q_limits is 'false': a
@@ -20,7 +20,9 @@ limit is reported with the load factor where it first did.
 QV curve: a fictitious generator at the bus holds its voltage, stepped down from v_max_pu; the
 reactive power it supplies, against that voltage. Q at its lowest is the bus's reactive margin:
 its negative is how much reactive load the bus can take before collapse, and a positive lowest
-Q means the bus already needs that much support.
+Q means the bus already needs that much support. The generators' reactive limits are held here as
+on the PV curve (q_limits), the fictitious generator's own unlimited: without them the machines
+nearby give whatever the bus asks and the margin comes out several times too large.
 
 The nose ignores thermal limits, so the first line or transformer past its rating along the curve is
 reported apart, first_thermal_limit, by interpolating between the steps: usually the margin that matters.
@@ -29,6 +31,7 @@ Each curve is at the network's own topology: run it again with an element out fo
 """
 import copy
 import math
+from collections import Counter
 
 import numpy as np
 import pandapower as pp
@@ -108,24 +111,36 @@ def _first_limit(points, heaviest):
 
 
 def _at_q_limit(n):
-    """The generators at a reactive limit in n's results: {name: 'max' or 'min'}."""
+    """The generators at a reactive limit in n's results: {index: 'max' or 'min'}."""
     out = {}
     if not len(n.gen) or 'max_q_mvar' not in n.gen.columns:
         return out
-    names = getattr(n, 'user_friendly_names', {}) or {}
     for g in n.gen.index:
-        if g not in n.res_gen.index or str(n.gen.at[g, 'name']) == LOWER_GEN:
+        if g not in n.res_gen.index or not bool(n.gen.at[g, 'in_service']) or str(n.gen.at[g, 'name']) in (LOWER_GEN, QV_GEN):
             continue
         q = float(n.res_gen.at[g, 'q_mvar'])
         for side, lim in (('max', n.gen.at[g, 'max_q_mvar']), ('min', n.gen.at[g, 'min_q_mvar'])):
             lim = _f(lim, float('nan'))
             if math.isfinite(lim) and abs(q - lim) <= 1e-4 * max(1.0, abs(lim)):
-                raw = str(n.gen.at[g, 'name'])
-                out[str(names.get(raw) or raw)] = side
+                out[g] = side
     return out
 
 
+def _gen_labels(net):
+    """Each generator's name; with its bus's where several share one, so that each can be told apart."""
+    friendly = getattr(net, 'user_friendly_names', {}) or {}
+    buses = _names(net)
+    raw = {g: str(friendly.get(net.gen.at[g, 'name']) or net.gen.at[g, 'name']) for g in net.gen.index}
+    count = Counter(raw.values())
+    out = {g: name if count[name] == 1 else f"{name} at {buses.get(net.gen.at[g, 'bus'], net.gen.at[g, 'bus'])}" for g, name in raw.items()}
+    count = Counter(out.values())
+    return {g: name if count[name] == 1 else f'{name} ({g})' for g, name in out.items()}
+
+
 LOWER_GEN = 'PV curve lower branch'
+QV_GEN = 'QV curve'
+NO_LIMIT = 1e9
+MAX_LOWER_SOLVES = 250
 
 
 def _voltage_controlled_buses(net):
@@ -162,45 +177,141 @@ def _lower_branch(nose, lam_nose, base, bus, shown, params, p_total, voltages):
     v_min = _f(params.get('lower_v_min_pu'), 0.3)
     work = copy.deepcopy(nose)
     v = float(nose.res_bus.at[bus, 'vm_pu'])
-    g = pp.create_gen(work, bus, p_mw=0.0, vm_pu=v, name=LOWER_GEN, slack=False, min_q_mvar=-1e9, max_q_mvar=1e9)
-    tol_q = 1e-6 * max(abs(p_total(nose)), 1.0)
+    g = pp.create_gen(work, bus, p_mw=0.0, vm_pu=v, name=LOWER_GEN, slack=False, min_q_mvar=-NO_LIMIT, max_q_mvar=NO_LIMIT)
+    tol_q = 1e-5 * max(abs(p_total(nose)), 1.0)
+    solves = 0
+
+    def keep_limited(n):
+        """
+        The machines at their reactive limit in n made fixed P and Q, for the solves that start from it: each would
+        otherwise begin with every machine holding its voltage again, far from the branch, and find it slowly or not.
+        """
+        if not base.get('q_limits') or base['gen'] is not None or base['sgen'] is not None or getattr(n, 'electrisim_pcs', None):
+            return
+        slack = n.gen['slack'].fillna(False).astype(bool) if 'slack' in n.gen.columns else None
+        for i in _at_q_limit(n):
+            if slack is not None and slack.at[i]:
+                continue
+            n.gen.at[i, 'in_service'] = False
+            pp.create_sgen(n, int(n.gen.at[i, 'bus']), p_mw=float(n.res_gen.at[i, 'p_mw']), q_mvar=float(n.res_gen.at[i, 'q_mvar']), name=f'{LOWER_GEN} {i}')
+
+    keep_limited(work)
 
     def q_at(lam, start):
+        nonlocal solves
+        solves += 1
         trial = _solve(start, lam, base, True)
         if trial is None:
             return None, None
         return float(trial.res_gen.at[g, 'q_mvar']), trial
 
-    points, last, lam_prev, stop = [], work, lam_nose, None
+    # The nose found lies below the true one by up to the tolerance, so just past it the load factor can be a
+    # little above lam_nose: held at lam_nose the search stuck there, and the branch ended at its first points.
+    lam_top = 1.05 * lam_nose
+
+    def load_factor(v, start, near, probe):
+        """The load factor where the held bus needs no reactive power at voltage v, and its solution; None if none."""
+        start.gen.at[g, 'vm_pu'] = v
+        expected = start.res_bus['vm_pu'].to_numpy(dtype=float)
+
+        def look(lam, at):
+            q, n = q_at(lam, at)
+            # Another solution than the one followed (the upper branch's, say) is no use.
+            if n is not None and np.nanmax(np.abs(n.res_bus['vm_pu'].to_numpy(dtype=float) - expected)) > JUMP_PU:
+                return None, None
+            return q, n
+
+        a, b = near, near - probe * lam_nose
+        qa, na = look(a, start)
+        qb, nb = look(b, start)
+        if (qa is None) != (qb is None):                      # the edge of what solves: both probes on its good side
+            if qa is None:
+                a, qa, na = b, qb, nb
+                b = a - probe * lam_nose
+            else:
+                b = a + probe * lam_nose
+            qb, nb = look(b, na)
+        for _ in range(25):
+            if qa is None or qb is None:
+                return None
+            if abs(qa) < tol_q:
+                return a, na
+            if abs(qb) < tol_q:
+                return b, nb
+            bracket = (qa < 0.0) != (qb < 0.0)
+            if bracket and abs(b - a) < 1e-7 * lam_nose:      # a generator meeting its limit: Q steps across zero
+                return b, nb
+            c = b - qb * (b - a) / (qb - qa) if qb != qa else None
+            if bracket:
+                lo, hi = min(a, b), max(a, b)
+                edge = 0.02 * (hi - lo)
+                c = 0.5 * (lo + hi) if c is None else min(max(c, lo + edge), hi - edge)
+            elif c is None:
+                return None
+            c = min(max(c, 0.0), lam_top)
+            nearest, nn = (b, nb) if abs(c - b) <= abs(c - a) else (a, na)
+            qc, nc = look(c, nn)
+            for _ in range(5):                                # no solution there: less far
+                if qc is not None:
+                    break
+                c = 0.5 * (c + nearest)
+                qc, nc = look(c, nn)
+            if qc is None or c in (a, b):
+                return None
+            if bracket and (qc < 0.0) == (qb < 0.0):          # keep the pair across zero
+                b, qb, nb = c, qc, nc
+            elif bracket:
+                a, qa, na = c, qc, nc
+            elif abs(qb) <= abs(qa):
+                a, qa, na, b, qb, nb = b, qb, nb, c, qc, nc
+            else:
+                b, qb, nb = c, qc, nc
+        return None
+
+    def predicted(v_new):
+        """The last solution, its voltages and load factor carried on along the branch to v_new."""
+        start = copy.deepcopy(trail[-1][2])
+        if len(trail) < 2:
+            return start, trail[-1][1]
+        (v0, l0, n0), (v1, l1, n1) = trail[-2:]
+        k = (v_new - v1) / (v1 - v0)
+        for col in ('vm_pu', 'va_degree'):
+            x0, x1 = (n.res_bus[col].to_numpy(dtype=float) for n in (n0, n1))
+            start.res_bus[col] = x1 + k * (x1 - x0)
+        return start, l1 + k * (l1 - l0)
+
+    # The held bus's voltage falls along the branch, but each step at a fixed load factor has a turning point of
+    # its own: past it only a start close to the answer finds it, so each step begins from the last two carried on.
+    points, trail, stop = [], [(v, lam_nose, work)], None
+    h, easy = dv, 0
     while True:
-        v -= dv
-        if v < v_min:
+        if solves > MAX_LOWER_SOLVES:
+            stop = f'{MAX_LOWER_SOLVES} load flows were used; a larger voltage step reaches further'
+            break
+        if v - h < v_min:
             stop = f'the weakest bus reached {v_min:g} pu'
             break
-        last.gen.at[g, 'vm_pu'] = v
-        a, b = lam_prev, lam_prev - 0.02 * lam_nose
-        qa, na = q_at(a, last)
-        qb, nb = q_at(b, last)
         found = None
-        for _ in range(30):
-            if qa is None or qb is None:
+        for probe in (0.02, 1e-3) if len(trail) < 2 else (1e-3, 1e-5):
+            start, near = predicted(v - h)
+            found = load_factor(v - h, start, near, probe)
+            if found is not None:
                 break
-            if abs(qb) < tol_q:
-                found = (b, nb)
-                break
-            if qb == qa:
-                break
-            c = b - qb * (b - a) / (qb - qa)
-            c = min(max(c, 0.0), lam_nose)
-            a, qa, na = b, qb, nb
-            b = c
-            qb, nb = q_at(b, nb)
+        if found is None and h > dv / 8.0:
+            h, easy = 0.5 * h, 0                              # a shorter step from the last solution
+            continue
         if found is None:
-            stop = f'no solution with the weakest bus at {v:.3f} pu'
+            stop = f'no solution with the weakest bus at {v - h:.3f} pu (its voltage turns back up there, or the branch ends)'
             break
-        lam_prev, last = found
-        points.append((lam_prev, p_total(last), voltages(last)))
-        if lam_prev < lam_min:
+        v -= h
+        easy += 1
+        if easy >= 3:
+            h, easy = min(2.0 * h, dv), 0
+        lam_now, last = found
+        keep_limited(last)
+        trail = [trail[-1], (v, lam_now, last)]
+        points.append((lam_now, p_total(last), voltages(last)))
+        if lam_now < lam_min:
             stop = f'the load factor fell below {lam_min:g}'
             break
     return points, stop
@@ -236,10 +347,11 @@ def pv_curve(net, params):
     points = [(1.0, p_total(last), voltages(last))]
     heavy = [_heaviest(last)]
     limited = {}
+    labels = _gen_labels(net)
 
     def note_limits(n, lam_n):
-        for name, side in _at_q_limit(n).items():
-            limited.setdefault(name, {'generator': name, 'limit': side, 'lambda': round(lam_n, 5)})
+        for g, side in _at_q_limit(n).items():
+            limited.setdefault(g, {'generator': labels.get(g, str(g)), 'limit': side, 'lambda': round(lam_n, 5)})
 
     note_limits(last, 1.0)
     lam = 1.0
@@ -302,20 +414,53 @@ def qv_curve(net, params):
     bus = hit[0]
     v_max, v_min = _f(params.get('v_max_pu'), 1.1), _f(params.get('v_min_pu'), 0.4)
     step = max(_f(params.get('v_step_pu'), 0.02), 1e-3)
+    q_limits = str(params.get('q_limits') or 'true').strip().lower() not in ('false', '0', 'no', 'off')
+    labels = _gen_labels(net)
     work = copy.deepcopy(net)
-    g = pp.create_gen(work, bus, p_mw=0.0, vm_pu=v_max, name='QV curve', slack=False)
+    g = pp.create_gen(work, bus, p_mw=0.0, vm_pu=v_max, name=QV_GEN, slack=False, min_q_mvar=-NO_LIMIT, max_q_mvar=NO_LIMIT)
+    # The bus's own machines hold no voltage of theirs beside the fictitious generator's (two set points on one bus do
+    # not solve): each keeps its power, and its reactive power is taken off the bus's need.
+    own = [i for i in work.gen.index if i != g and int(work.gen.at[i, 'bus']) == int(bus) and bool(work.gen.at[i, 'in_service'])]
+    for i in own:
+        scale = _f(work.gen.at[i, 'scaling'], 1.0) if 'scaling' in work.gen.columns else 1.0
+        work.gen.at[i, 'in_service'] = False
+        pp.create_sgen(work, bus, p_mw=float(work.gen.at[i, 'p_mw']) * scale, q_mvar=0.0, name=f'{QV_GEN} {i}')
+
+    def reach(i, col):
+        return _f(work.gen.at[i, col], float('nan')) if col in work.gen.columns else float('nan')
+
+    bounded = q_limits and all(math.isfinite(reach(i, c)) for i in own for c in ('min_q_mvar', 'max_q_mvar'))
+
+    def supplied(n, v):
+        """The fictitious generator's reactive power: the bus's need less its own machines', each at its upper limit
+        while the bus is held below its set voltage, at its lower one above it, and between them at it."""
+        q = float(n.res_gen.at[g, 'q_mvar'])
+        if not bounded:
+            return q
+        for i in own:
+            low, high, dv = reach(i, 'min_q_mvar'), reach(i, 'max_q_mvar'), v - float(work.gen.at[i, 'vm_pu'])
+            q -= high if dv < -1e-6 else low if dv > 1e-6 else min(max(q, low), high)
+        return q
+
+    limited = {}
     points = []
     warnings = []
+    if own and not bounded:
+        warnings.append("The bus's own machine has no reactive limit here: the curve is what the bus needs in all, that machine's share included.")
     warm = False
     v = v_max
     while v >= v_min - 1e-9:
         work.gen.at[g, 'vm_pu'] = v
         try:
-            pe._electrisim_runpp(work, algorithm='nr', calculate_voltage_angles=True, init='results' if warm else 'auto', max_iteration=30)
+            pe._electrisim_runpp(work, algorithm='nr', calculate_voltage_angles=True, init='results' if warm else 'auto', max_iteration=30,
+                                 enforce_q_lims=q_limits)
         except pp.LoadflowNotConverged:
             warnings.append(f'The load flow did not solve at {v:.3f} pu, so the curve stops there.')
             break
-        points.append((round(v, 5), float(work.res_gen.at[g, 'q_mvar'])))
+        points.append((round(v, 5), supplied(work, v)))
+        if q_limits:
+            for i, side in _at_q_limit(work).items():
+                limited.setdefault((i, side), {'generator': labels.get(i, str(i)), 'limit': side, 'v_pu': round(v, 5)})
         warm = True
         v -= step
     if not points:
@@ -325,7 +470,7 @@ def qv_curve(net, params):
     if k == len(points) - 1:
         warnings.append('Q is lowest at the end of the range: widen it to find the true minimum.')
     return {'error': False, 'bus': _names(net)[bus], 'v_pu': [p[0] for p in points], 'q_mvar': [round(p[1], 4) for p in points],
-            'q_min_mvar': round(q_min, 4), 'v_at_q_min_pu': v_crit, 'reactive_margin_mvar': round(-q_min, 4), 'warnings': warnings}
+            'q_min_mvar': round(q_min, 4), 'v_at_q_min_pu': v_crit, 'reactive_margin_mvar': round(-q_min, 4), 'q_limits': q_limits, 'limited': list(limited.values()), 'warnings': warnings}
 
 
 def study(net, params):

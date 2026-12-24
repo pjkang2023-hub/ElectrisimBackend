@@ -12,20 +12,26 @@ the difference is all of it: a 34.5 kV backbone with no zigzag gave 228 A of
 "earth fault" (the EMT study, which builds the windings, gives 6.5 A of
 cable capacitance); with its two zigzags, 249 A where EMT gives 427 A.
 
+It also adds an asynchronous static generator's impedance to its bus's, where
+pandapower wrote it over a generator's (_install_async_sgens).
+
 ``install()`` wraps pandapower's ``_calc_ikss_1ph`` where ``calc_sc`` calls
 it: after it, each faulted bus's current-source current is scaled by its own
 factor; with one faulted bus, the sources' injections too, so the branch
 currents carry the same share. Once, process-wide; idempotent.
 """
 import importlib
+from types import SimpleNamespace
 
 import numpy as np
 
+from pandapower.pypower.idx_bus import BS, GS
 from pandapower.pypower.idx_bus_sc import IKCV, IKSS1, IKSS2, R_EQUIV, X_EQUIV
 
 # The module, not the function the package exports under its name.
 _calc_sc = importlib.import_module('pandapower.shortcircuit.calc_sc')
 _results = importlib.import_module('pandapower.shortcircuit.results')
+_conversion = importlib.import_module('pandapower.shortcircuit.ppc_conversion')
 
 
 def current_source_factor(ppci, ppci_0, buses):
@@ -68,8 +74,41 @@ def _cap_at_converter_limits(net, ppci, ppci_0, buses, fault='1ph'):
                 ppci_0['bus'][i, IKSS1] *= f
 
 
+class _OnlySgens(SimpleNamespace):
+    """What pandapower's _add_sgen_sc_z reads of a network, with some of its static generators only."""
+
+    def __getitem__(self, key):
+        return getattr(self, key)
+
+
+def _install_async_sgens():
+    """
+    An asynchronous static generator's impedance added to its bus's. pandapower 3.3 writes it over what is there
+    (= for +=): the bus lost a synchronous generator's contribution, a ward's or motor's, or a doubly fed unit's.
+    """
+    original = _conversion._add_sgen_sc_z
+    if getattr(original, '_electrisim_adds', False):
+        return
+
+    def _add_sgen_sc_z(net, ppc):
+        if len(net.sgen) == 0 or 'generator_type' not in net.sgen.columns:
+            return
+        for kind in ('async_doubly_fed', 'async'):
+            some = net.sgen[net.sgen['generator_type'] == kind]
+            if not len(some):
+                continue
+            before = ppc['bus'][:, [GS, BS]].copy()
+            ppc['bus'][:, [GS, BS]] = 0.0
+            original(_OnlySgens(sgen=some, bus=net.bus, _pd2ppc_lookups=net._pd2ppc_lookups), ppc)
+            ppc['bus'][:, [GS, BS]] += before
+
+    _add_sgen_sc_z._electrisim_adds = True
+    _conversion._add_sgen_sc_z = _add_sgen_sc_z
+
+
 def install():
     import sc_kappa
+    _install_async_sgens()
     sc_kappa.install()     # IEC 60909 method C with every source's reactance at fc
     original = _calc_sc._calc_ikss_1ph
     if getattr(original, '_electrisim_iec_current_sources', False):
