@@ -1138,7 +1138,9 @@ def simulation():
                         controlmode,
                         harmonics,
                         neglect_load_y,
-                        export_commands
+                        export_commands,
+                        skin_effect=str(in_data[x].get('skinEffect', False)).strip().lower() in ('true', '1', 'yes'),
+                        transformer_eddy_percent=in_data[x].get('transformerEddyPercent')
                     )
                 else:
                     response_data = opendss_electrisim.powerflow(

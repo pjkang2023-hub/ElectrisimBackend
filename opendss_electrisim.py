@@ -7129,9 +7129,70 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
     #PF
         
         
+# The share of a transformer's winding resistance that is eddy loss at the fundamental, %: it grows with h^2. 20 % is
+# what ETAP's results show on the benchmark's radial grid, on a 40 and a 0.8 MVA transformer (24 Dec 2026).
+HARMONIC_TRANSFORMER_EDDY_PERCENT = 20.0
+
+
+def _harmonic_line_r(h, cable):
+    """
+    A line's resistance at harmonic h over its own at the fundamental: IEEE
+    Std 399's skin effect, 1 + 0.646 h^2 / (192 + 0.518 h^2) for an overhead
+    line and 0.187 + 0.532 sqrt(h) for a cable (no less than 1), both of the
+    d.c. resistance.
+    """
+    if cable:
+        return max(1.0, 0.187 + 0.532 * math.sqrt(h))
+    dc = lambda n: 1.0 + 0.646 * n * n / (192.0 + 0.518 * n * n)
+    return dc(h) / dc(1.0)
+
+
+def _harmonic_transformer_r(h, eddy_percent):
+    """A transformer's resistance at harmonic h over its own at the fundamental: its eddy-loss share grows with h^2."""
+    p = eddy_percent / 100.0
+    return 1.0 - p + p * h * h
+
+
+def _harmonic_resistances(dss, in_data, lines, transformers):
+    """
+    What the skin effect changes, as OpenDSS holds it at the fundamental:
+    ([(line, R1, R0, is a cable)], [(transformer, its windings' %R)]). Not an
+    impedance element, whose R is entered as it is; nor a transformer drawn
+    with XRConst, whose R OpenDSS raises itself.
+    """
+    drawn = {str(el.get('name')): el for el in in_data.values()
+             if isinstance(el, dict) and str(el.get('typ', '')).startswith('Line')}
+    line_rows, trafo_rows = [], []
+    for key, name in lines.items():
+        if str(key) in drawn:
+            dss.Lines.Name(name)
+            line_rows.append((name, dss.Lines.R1(), dss.Lines.R0(), str(drawn[str(key)].get('type') or '').strip().lower() == 'cs'))
+    for name in transformers:
+        dss.Transformers.Name(name)
+        if str(dss.Properties.Value('XRConst')).strip().lower() in ('yes', 'true'):
+            continue
+        percent = []
+        for w in range(1, dss.Transformers.NumWindings() + 1):
+            dss.Transformers.Wdg(w)
+            percent.append(dss.Transformers.R())
+        trafo_rows.append((name, percent))
+    return line_rows, trafo_rows
+
+
+def _set_harmonic_resistances(execute_dss_command, rows, h, eddy_percent):
+    """Each line's and transformer's resistance at harmonic h."""
+    line_rows, trafo_rows = rows
+    for name, r1, r0, cable in line_rows:
+        k = _harmonic_line_r(h, cable)
+        execute_dss_command(f'Edit Line.{name} R1={r1 * k:.9g} R0={r0 * k:.9g}')
+    k = _harmonic_transformer_r(h, eddy_percent)
+    for name, percent in trafo_rows:
+        execute_dss_command(f"Edit Transformer.{name} %Rs=[{' '.join(f'{r * k:.9g}' for r in percent)}]")
+
+
 def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterations,
                       tolerance, controlmode, harmonics, neglect_load_y=False,
-                      export_commands=False):
+                      export_commands=False, skin_effect=False, transformer_eddy_percent=None):
     """
     Perform OpenDSS harmonic analysis with full per-bus / per-line results.
 
@@ -7144,7 +7205,22 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
     5. Return everything in the same JSON envelope that the frontend
        already knows (busbars, lines, etc.) plus a new
        ``harmonic_analysis`` block with per-element detail.
-    """    # ---- Parse harmonic orders ------------------------------------------------
+
+    ``skin_effect``: the lines' and transformers' resistance rises with
+    frequency (_harmonic_line_r, _harmonic_transformer_r), each order solved
+    with its own; off, OpenDSS holds it constant, which reads high at a
+    resonance. ``transformer_eddy_percent``: the transformers' eddy-loss share
+    (HARMONIC_TRANSFORMER_EDDY_PERCENT by default).
+    """
+    eddy = HARMONIC_TRANSFORMER_EDDY_PERCENT
+    if transformer_eddy_percent not in (None, ''):
+        try:
+            eddy = float(transformer_eddy_percent)
+        except (TypeError, ValueError):
+            eddy = float('nan')
+        if skin_effect and not 0.0 <= eddy <= 100.0:
+            return json.dumps({"error": "The transformers' eddy-loss share must be a number from 0 to 100 %."})
+    # ---- Parse harmonic orders ------------------------------------------------
     harmonic_orders = []
     if isinstance(harmonics, str):
         for token in harmonics.replace(';', ',').split(','):
@@ -7457,8 +7533,20 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
         execute_dss_command(f"Edit Transformer.{hvdc_trafos[302]} conns=[wye delta] leadlag=lead")
         print("[OpenDSS][HARMONICS] Applied HVDC harmonics cancelling: 3->301 wye-wye, 3->302 wye-delta leadlag=lead")
 
+    sampled_orders = all_harmonics
     try:
-        execute_dss_command('solve')
+        if skin_effect:
+            # Each order on its own, its resistances set first. Every solve samples the fundamental's saved voltages
+            # before its own order.
+            sampled_orders = [n for h in all_harmonics if h > 1 for n in (1, h)]
+            rows = _harmonic_resistances(dss, in_data, LinesDict,
+                                         list(TransformersDict.values()) + list(Transformers3WDict.values()))
+            for h in sampled_orders[1::2]:
+                _set_harmonic_resistances(execute_dss_command, rows, h, eddy)
+                execute_dss_command(f'set harmonics=[{h}]')
+                execute_dss_command('solve')
+        else:
+            execute_dss_command('solve')
     except Exception as e:
         return json.dumps({"error": f"OpenDSS harmonic solve failed: {e}"})
 
@@ -7502,7 +7590,7 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
                 print(f"[OpenDSS][HARMONICS]   Channel(1) error: {ch_e}")
                 v_data = []
             
-            for idx, h in enumerate(all_harmonics):
+            for idx, h in enumerate(sampled_orders):
                 if h == 1 or h not in harmonic_orders:
                     continue
                 if bus_key not in bus_harmonic_v:
@@ -7535,7 +7623,7 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
             except Exception:
                 i_data = []
             
-            for idx, h in enumerate(all_harmonics):
+            for idx, h in enumerate(sampled_orders):
                 if h == 1 or h not in harmonic_orders:
                     continue
                 if idx < len(i_data):
@@ -7623,7 +7711,10 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
         "frequency_hz": frequency,
         "harmonic_orders": harmonic_orders,
         "neglectLoadY": bool(neglect_load_y),
+        "skinEffect": bool(skin_effect),
     }
+    if skin_effect:
+        base_result["harmonic_analysis"]["transformerEddyPercent"] = eddy
     if export_commands:
         existing_text = base_result.get("opendss_commands", "")
         harmonic_text = "\n".join(["# --- HARMONIC ANALYSIS ---"] + opendss_commands) if opendss_commands else ""
