@@ -247,6 +247,29 @@ def test_a_generator_beyond_its_reactive_limits_is_named(quiet):
     assert inside == nothing == []
 
 
+def test_a_generator_inside_its_limits_and_past_its_rating_is_named(quiet):
+    with quiet():
+        q, w = _gen_net(min_q_mvar=-500.0, max_q_mvar=500.0, sn_mva=20.0)
+    assert len(w) == 1 and '1 generator(s) past their rating' in w[0]
+
+
+def test_the_drawn_limits_never_reach_the_solver(quiet):
+    """A static generator's capability curve has the load flow enforce limits: the drawn ones are for the warning."""
+    request = _payload('reference_radial')
+    for v in request.values():
+        if str(v.get('typ', '')).startswith('Generator'):
+            v.update(drawn_min_q_mvar='-0.1', drawn_max_q_mvar='0.1')
+    nets = []
+    with pytest.MonkeyPatch.context() as mp, quiet():
+        import app as flask_app
+        real = pe._electrisim_warn_generator_q
+        mp.setattr(pe, '_electrisim_warn_generator_q', lambda net: (nets.append(net), real(net)))
+        flask_app.app.test_client().post('/', json=request)
+    gen = nets[0].gen
+    assert gen.electrisim_drawn_max_q_mvar.iloc[0] == 0.1
+    assert 'max_q_mvar' not in gen.columns or gen.max_q_mvar.isna().all()
+
+
 def test_many_generators_make_one_warning_naming_the_worst(quiet):
     net = pp.create_empty_network()
     b = pp.create_bus(net, 110.0, name='B')
@@ -269,7 +292,7 @@ def test_the_load_flow_carries_the_generator_warning(client, quiet):
     before = _post(client, quiet, copy.deepcopy(request))
     gen = next(v for v in request.values() if str(v.get('typ', '')).startswith('Generator'))
     q = before['generators'][0]['q_mvar']
-    gen.update(min_q_mvar=str(q - 2), max_q_mvar=str(q - 1))
+    gen.update(drawn_min_q_mvar=str(q - 2), drawn_max_q_mvar=str(q - 1))      # as the load flow screen sends them
     after = _post(client, quiet, request)
     assert any('outside the reactive limits' in w for w in after['warnings'])
     assert not any('reactive limits' in w for w in before.get('warnings') or [])

@@ -3447,10 +3447,11 @@ def _electrisim_rectifiers_within_rating(net):
 
 def _electrisim_warn_generator_q(net):
     """
-    The generators the load flow has outside the reactive limits drawn on them; with none drawn, those past their
-    rating. The load flow holds a generator's voltage whatever reactive power that takes, and said nothing: a
-    58.8 MVA machine supplied 2,576 Mvar unremarked. One line for each of the two, the worst five named with their
-    buses: a large network has dozens, and most are called "Generator".
+    The generators the load flow has outside the reactive limits drawn on them (0 / 0 is none drawn), and those past
+    their rating. The load flow holds a generator's voltage whatever reactive power that takes, and said nothing: a
+    58.8 MVA machine supplied 2,576 Mvar unremarked. One line for each of the two, the worst first with their buses
+    (most are called "Generator"): up to 20 outside their limits, and 5 past their rating, as a large network has
+    dozens.
     """
     gen, res = net.get('gen'), net.get('res_gen')
     if gen is None or res is None or not len(gen) or 'q_mvar' not in res.columns:
@@ -3465,22 +3466,23 @@ def _electrisim_warn_generator_q(net):
             continue
         bus = net.bus.at[gen.at[i, 'bus'], 'name']
         label = f"'{names.get(gen.at[i, 'name'], gen.at[i, 'name'])}' at bus '{names.get(bus, bus)}'"
-        lo, hi = (float(gen.at[i, c]) if c in gen.columns and pd.notna(gen.at[i, c]) else None
-                  for c in ('min_q_mvar', 'max_q_mvar'))
+        lo, hi = (next((float(gen.at[i, c]) for c in (f'electrisim_drawn_{side}', side)
+                        if c in gen.columns and pd.notna(gen.at[i, c])), None)
+                  for side in ('min_q_mvar', 'max_q_mvar'))
         sn = float(gen.at[i, 'sn_mva']) if 'sn_mva' in gen.columns and pd.notna(gen.at[i, 'sn_mva']) else 0.0
         if lo is not None and hi is not None and hi > lo:
             slack = max(1e-3, 5e-4 * max(abs(lo), abs(hi)))
             if q > hi + slack or q < lo - slack:
                 outside.append((max(q - hi, lo - q), f"{label} gives {q:.4g} Mvar ({lo:.4g} to {hi:.4g} Mvar)"))
-        elif sn > 0 and math.hypot(p, q) > sn * 1.0005:
+        if sn > 0 and math.hypot(p, q) > sn * 1.0005:
             part = math.hypot(p, q) / sn
             past.append((part, f"{label} gives {p:.4g} MW and {q:.4g} Mvar, {100 * part:.0f} % of {sn:.4g} MVA"))
-    for rows, what in ((outside, 'outside the reactive limits drawn on them'),
-                       (past, 'past their rating, with no reactive limits drawn')):
+    for rows, what, most in ((outside, 'outside the reactive limits drawn on them', 20),
+                             (past, 'past their rating', 5)):
         if rows:
             rows.sort(key=lambda r: -r[0])
-            more = f"; and {len(rows) - 5} more" if len(rows) > 5 else ''
-            _electrisim_warn(net, f"{len(rows)} generator(s) {what}: {'; '.join(t for _, t in rows[:5])}{more}. "
+            more = f"; and {len(rows) - most} more" if len(rows) > most else ''
+            _electrisim_warn(net, f"{len(rows)} generator(s) {what}: {'; '.join(t for _, t in rows[:most])}{more}. "
                                   "The load flow holds their voltage whatever reactive power that takes.")
 
 
@@ -7380,6 +7382,12 @@ def create_other_elements(in_data,net,x, Busbars):
             # Its governor's droop R (p.u. on its rated MVA), from its Dynamics tab as ANDES reads it:
             # islanded with grid-forming PCS, it takes its share of the imbalance by it.
             net.gen.at[gen_idx, 'electrisim_gov_r'] = _electrisim_governor_droop(in_data[x])
+            # Its reactive limits as drawn, which the load flow screen sends for the warning alone.
+            _q = _electrisim_opf_optional_fields_from_payload(
+                in_data[x], float_keys=('drawn_min_q_mvar', 'drawn_max_q_mvar'))
+            for _c in ('drawn_min_q_mvar', 'drawn_max_q_mvar'):
+                if _c in _q:
+                    net.gen.at[gen_idx, f'electrisim_{_c}'] = _q[_c]
             ansi_mt = in_data[x].get('ansi_machine_type')
             if ansi_mt and str(ansi_mt).strip().lower() not in ('', 'none', 'null'):
                 if 'ansi_machine_type' not in net.gen.columns:
