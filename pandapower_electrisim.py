@@ -2898,7 +2898,7 @@ def _electrisim_finish_dc_dc(net):
 
 # The studies that model DC/DC converters; the others see each as the power its input draws.
 _DCDC_STUDIES = ('PowerFlowPandaPower', 'TimeSeriesSimulationPandaPower', 'ContingencyAnalysisPandaPower', 'EmtStudy',
-                 'DcFaultStudy', 'AcDcOpfPandaPower')
+                 'DcFaultStudy', 'AcDcOpfPandaPower', 'EconomicAnalysisPandaPower')
 
 
 def _electrisim_freeze_dc_dc(net):
@@ -3443,6 +3443,45 @@ def _electrisim_rectifiers_within_rating(net):
             worst = max(worst, abs(target - p_dc))
             net.vsc.at[vi, 'control_value_dc'] = target
     return worst
+
+
+def _electrisim_warn_generator_q(net):
+    """
+    The generators the load flow has outside the reactive limits drawn on them; with none drawn, those past their
+    rating. The load flow holds a generator's voltage whatever reactive power that takes, and said nothing: a
+    58.8 MVA machine supplied 2,576 Mvar unremarked. One line for each of the two, the worst five named with their
+    buses: a large network has dozens, and most are called "Generator".
+    """
+    gen, res = net.get('gen'), net.get('res_gen')
+    if gen is None or res is None or not len(gen) or 'q_mvar' not in res.columns:
+        return
+    names = getattr(net, 'user_friendly_names', None) or {}
+    outside, past = [], []
+    for i in gen.index:
+        if i not in res.index or not bool(gen.at[i, 'in_service']) or _electrisim_is_aux(gen, i) or _electrisim_is_pcs(gen, i):
+            continue   # (a PCS says its own loading)
+        p, q = float(res.at[i, 'p_mw']), float(res.at[i, 'q_mvar'])
+        if not (np.isfinite(p) and np.isfinite(q)):
+            continue
+        bus = net.bus.at[gen.at[i, 'bus'], 'name']
+        label = f"'{names.get(gen.at[i, 'name'], gen.at[i, 'name'])}' at bus '{names.get(bus, bus)}'"
+        lo, hi = (float(gen.at[i, c]) if c in gen.columns and pd.notna(gen.at[i, c]) else None
+                  for c in ('min_q_mvar', 'max_q_mvar'))
+        sn = float(gen.at[i, 'sn_mva']) if 'sn_mva' in gen.columns and pd.notna(gen.at[i, 'sn_mva']) else 0.0
+        if lo is not None and hi is not None and hi > lo:
+            slack = max(1e-3, 5e-4 * max(abs(lo), abs(hi)))
+            if q > hi + slack or q < lo - slack:
+                outside.append((max(q - hi, lo - q), f"{label} gives {q:.4g} Mvar ({lo:.4g} to {hi:.4g} Mvar)"))
+        elif sn > 0 and math.hypot(p, q) > sn * 1.0005:
+            part = math.hypot(p, q) / sn
+            past.append((part, f"{label} gives {p:.4g} MW and {q:.4g} Mvar, {100 * part:.0f} % of {sn:.4g} MVA"))
+    for rows, what in ((outside, 'outside the reactive limits drawn on them'),
+                       (past, 'past their rating, with no reactive limits drawn')):
+        if rows:
+            rows.sort(key=lambda r: -r[0])
+            more = f"; and {len(rows) - 5} more" if len(rows) > 5 else ''
+            _electrisim_warn(net, f"{len(rows)} generator(s) {what}: {'; '.join(t for _, t in rows[:5])}{more}. "
+                                  "The load flow holds their voltage whatever reactive power that takes.")
 
 
 def _electrisim_warn_branch_overloads(net):
@@ -11654,6 +11693,7 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                 result = {**result, **_electrisim_dc_results(net)}
                 # Lines and transformers past their rating, said as the converters' are.
                 _electrisim_warn_branch_overloads(net)
+                _electrisim_warn_generator_q(net)
 
                 #Switch (net.res_switch: p_from_mw, q_from_mvar, p_to_mw, q_to_mvar, i_ka, loading_percent)
                 if(hasattr(net, 'res_switch') and not net.res_switch.empty):
@@ -16449,20 +16489,85 @@ def _economic_get_generation_profile(generation_profile, time_steps):
     return out
 
 
+def _economic_loss_rows(net):
+    """
+    Each element's active losses (MW) in the network's last load flow: lines, transformers, impedances, DC lines
+    and cables, and the converters - on a network with a DC side, much of the total. The study's table of losses,
+    its total and the year's energy all come from here (the year left the DC cables out).
+    """
+    ufn = getattr(net, 'user_friendly_names', None) or {}
+    rows = []
+
+    def add(element_type, name, ident, pl_mw):
+        if pl_mw is not None and np.isfinite(pl_mw) and pl_mw > 0:
+            rows.append({'element_type': element_type, 'name': ufn.get(name, name), 'id': str(ident), 'pl_mw': float(pl_mw)})
+
+    for table, element_type in (('line', 'Line'), ('trafo', 'Transformer'), ('trafo3w', 'Three Winding Transformer'),
+                                ('impedance', 'Impedance'), ('dcline', 'DC Line'), ('line_dc', 'DC Line')):
+        df, res = net.get(table), net.get(f'res_{table}')
+        if df is None or res is None or not len(res) or 'pl_mw' not in res.columns:
+            continue
+        for i in res.index:
+            # Electrisim's own aids: a battery's resistance, a converter's internal stages (counted with it below)
+            if i not in df.index or _electrisim_is_aux(df, i) or (table == 'line_dc' and _electrisim_is_hidden(df, i)):
+                continue
+            add(element_type, df.at[i, 'name'] if 'name' in df.columns else str(i), i, res.at[i, 'pl_mw'])
+
+    for table, dc_columns in (('vsc', ('p_dc_mw',)), ('b2b_vsc', ('p_dc_mw_p', 'p_dc_mw_m'))):
+        df, res = net.get(table), net.get(f'res_{table}')
+        if df is None or res is None or not len(res):
+            continue
+        for i in res.index:
+            if i in df.index and not _electrisim_is_aux(df, i):
+                add('Converter', df.at[i, 'name'], i, sum(float(res.at[i, c]) for c in ('p_mw',) + dc_columns))
+    for rec in getattr(net, 'electrisim_dc_dc_converters', None) or []:
+        r = _electrisim_dc_dc_result(net, rec)
+        add('Converter', r['name'], r['id'], r['loss_mw'])
+    for rec in getattr(net, 'electrisim_ssts', None) or []:
+        r = _electrisim_sst_result(net, rec)
+        add('Converter', r['name'], r['id'], sum(st.get('loss_mw') or 0.0 for st in r.get('stages') or []))
+    for rec in getattr(net, 'electrisim_pcs', None) or []:
+        r = _electrisim_pcs_result(net, rec)
+        add('Converter', r['name'], r['id'], r['loss_mw'])
+    return rows
+
+
 def _economic_get_loss_mw(net):
-    """Return total active power loss (MW) from pandapower results."""
-    loss = 0.0
-    if hasattr(net, 'res_line') and not net.res_line.empty:
-        loss += float(net.res_line['pl_mw'].sum())
-    if hasattr(net, 'res_trafo') and not net.res_trafo.empty:
-        loss += float(net.res_trafo['pl_mw'].sum())
-    if hasattr(net, 'res_trafo3w') and not net.res_trafo3w.empty:
-        loss += float(net.res_trafo3w['pl_mw'].sum())
-    if hasattr(net, 'res_impedance') and not net.res_impedance.empty:
-        loss += float(net.res_impedance['pl_mw'].sum())
-    if hasattr(net, 'res_dcline') and not net.res_dcline.empty:
-        loss += float(net.res_dcline['pl_mw'].sum())
-    return loss
+    """Total active power loss (MW) of the last load flow."""
+    return float(sum(r['pl_mw'] for r in _economic_loss_rows(net)))
+
+
+def _economic_interpolate(axes, grid, points):
+    """
+    The grid's values at the points: a cubic through the four grid values around each point along each axis.
+    Losses go with the square of the load, and straight lines between eleven values read 0.6 % too high over a
+    year. Where one of those values is missing (NaN: no load flow solution there), straight lines between the
+    nearest two; NaN if one of those is missing too.
+    """
+    def stencil(axis, x, width):
+        # each point's grid indices along an axis, and their Lagrange weights
+        width = min(width, len(axis))
+        first = np.clip(np.searchsorted(axis, x, side='right') - width // 2, 0, len(axis) - width)
+        idx = first[:, None] + np.arange(width)
+        at = axis[idx]
+        weights = np.ones(idx.shape)
+        for a in range(width):
+            for b in range(width):
+                if a != b:
+                    weights[:, a] *= (x - at[:, b]) / (at[:, a] - at[:, b])
+        return idx, weights
+
+    def values(width):
+        (i, wi), (j, wj) = (stencil(axis, x, width) for axis, x in zip(axes, points))
+        near = grid[i[:, :, None], j[:, None, :]]
+        weights = wi[:, :, None] * wj[:, None, :]
+        return np.where(np.abs(weights) > 1e-12, near * weights, 0.0).sum(axis=(1, 2))
+
+    out = values(4)
+    missing = ~np.isfinite(out)
+    if missing.any():
+        out[missing] = values(2)[missing]
+    return out
 
 
 def economic_analysis(net, in_data, params):
@@ -16505,8 +16610,9 @@ def economic_analysis(net, in_data, params):
                 energy_price = None
         
         try:
-            pp.runpp(net, algorithm=algorithm, calculate_voltage_angles=calculate_voltage_angles, init=init,
-                     **_electrisim_enforce_q_lims_kw(net))
+            # Electrisim's load flow: a network with a DC side does not solve with pandapower's alone.
+            _electrisim_runpp(net, algorithm=algorithm, calculate_voltage_angles=calculate_voltage_angles, init=init,
+                              **_electrisim_enforce_q_lims_kw(net))
         except Exception as pf_err:
             return {
                 'error': f'Power flow failed: {str(pf_err)}',
@@ -16565,73 +16671,10 @@ def economic_analysis(net, in_data, params):
                 })
                 total_capex += cost_val
         
-        # Helper to resolve user-friendly name (same as CAPEX breakdown)
-        def _friendly_name(net, internal_name):
-            return getattr(net, 'user_friendly_names', {}).get(internal_name, internal_name)
+        # Power losses from the load flow's results
+        power_losses_breakdown = _economic_loss_rows(net)
+        total_power_losses_mw = sum(r['pl_mw'] for r in power_losses_breakdown)
 
-        # Collect power losses from pandapower results
-        power_losses_breakdown = []
-        total_power_losses_mw = 0.0
-
-        if hasattr(net, 'res_line') and not net.res_line.empty:
-            for index, row in net.res_line.iterrows():
-                pl_mw = float(row.get('pl_mw', 0) or 0)
-                if pl_mw > 0:
-                    internal = net.line.at[index, 'name'] if 'name' in net.line.columns else str(index)
-                    name = _friendly_name(net, internal)
-                    power_losses_breakdown.append({'element_type': 'Line', 'name': name, 'id': str(index), 'pl_mw': pl_mw})
-                    total_power_losses_mw += pl_mw
-
-        if hasattr(net, 'res_trafo') and not net.res_trafo.empty:
-            for index, row in net.res_trafo.iterrows():
-                pl_mw = float(row.get('pl_mw', 0) or 0)
-                if pl_mw > 0:
-                    internal = net.trafo.at[index, 'name'] if 'name' in net.trafo.columns else str(index)
-                    name = _friendly_name(net, internal)
-                    power_losses_breakdown.append({'element_type': 'Transformer', 'name': name, 'id': str(index), 'pl_mw': pl_mw})
-                    total_power_losses_mw += pl_mw
-
-        if hasattr(net, 'res_trafo3w') and not net.res_trafo3w.empty:
-            for index, row in net.res_trafo3w.iterrows():
-                pl_mw = float(row.get('pl_mw', 0) or 0)
-                if pl_mw > 0:
-                    internal = net.trafo3w.at[index, 'name'] if 'name' in net.trafo3w.columns else str(index)
-                    name = _friendly_name(net, internal)
-                    power_losses_breakdown.append({'element_type': 'Three Winding Transformer', 'name': name, 'id': str(index), 'pl_mw': pl_mw})
-                    total_power_losses_mw += pl_mw
-
-        if hasattr(net, 'res_impedance') and not net.res_impedance.empty:
-            for index, row in net.res_impedance.iterrows():
-                pl_mw = float(row.get('pl_mw', 0) or 0)
-                if pl_mw > 0:
-                    internal = net.impedance.at[index, 'name'] if 'name' in net.impedance.columns else str(index)
-                    name = _friendly_name(net, internal)
-                    power_losses_breakdown.append({'element_type': 'Impedance', 'name': name, 'id': str(index), 'pl_mw': pl_mw})
-                    total_power_losses_mw += pl_mw
-
-        if hasattr(net, 'res_dcline') and not net.res_dcline.empty:
-            for index, row in net.res_dcline.iterrows():
-                pl_mw = float(row.get('pl_mw', 0) or 0)
-                if pl_mw > 0:
-                    internal = net.dcline.at[index, 'name'] if 'name' in net.dcline.columns else str(index)
-                    name = _friendly_name(net, internal)
-                    power_losses_breakdown.append({'element_type': 'DC Line', 'name': name, 'id': str(index), 'pl_mw': pl_mw})
-                    total_power_losses_mw += pl_mw
-        
-        if hasattr(net, 'res_line_dc') and not net.res_line_dc.empty:
-            for index, row in net.res_line_dc.iterrows():
-                pl_mw = float(row.get('pl_mw', 0) or 0)
-                if _electrisim_is_hidden(net.line_dc, index):
-                    continue   # a battery's own resistance
-                if pl_mw > 0:
-                    try:
-                        internal = net.line_dc.at[index, 'name'] if hasattr(net, 'line_dc') and index in net.line_dc.index and 'name' in net.line_dc.columns else str(index)
-                    except Exception:
-                        internal = str(index)
-                    name = _friendly_name(net, internal)
-                    power_losses_breakdown.append({'element_type': 'DC Line', 'name': name, 'id': str(index), 'pl_mw': pl_mw})
-                    total_power_losses_mw += pl_mw
-        
         total_energy_losses_mwh = None
         total_energy_losses_period_mwh = None
         total_energy_losses_annual_mwh = None
@@ -16642,14 +16685,26 @@ def economic_analysis(net, in_data, params):
         if use_generation_profile:
             load_scale = _economic_get_load_profile(load_profile, time_steps)
             gen_scale = _economic_get_generation_profile(generation_profile, time_steps)
-            orig_load_p = net.load['p_mw'].copy() if len(net.load) > 0 else None
-            orig_load_q = net.load['q_mvar'].copy() if len(net.load) > 0 else None
-            # The generation profile (solar, wind) is for static generators and
-            # wind turbines. Synchronous generators keep their drawn P: a 4 MW
-            # CHP plant followed the onshore-wind profile, averaging 1.7 MW, and
-            # the year's losses came out 12 % low.
-            orig_sgen_p = net.sgen['p_mw'].copy() if len(net.sgen) > 0 else None
-            orig_sgen_q = net.sgen['q_mvar'].copy() if len(net.sgen) > 0 and 'q_mvar' in net.sgen.columns else None
+            # The load profile is for every load drawn, AC and DC. The generation profile (solar, wind) is
+            # for static generators and wind turbines; synchronous generators keep their drawn P: a 4 MW
+            # CHP plant followed the onshore-wind profile, averaging 1.7 MW, and the year's losses came out
+            # 12 % low. A PCS follows it with a PV array behind it, not with a battery or fuel cells.
+            # Electrisim's own aids (a converter's input) follow neither: the load flow sets them.
+            stores = {(r['table'], r['index']) for r in getattr(net, 'electrisim_pcs', None) or []
+                      if r['source']['kind'] != 'PV Array'}
+            drawn = []
+            for table, columns, profile in (('load', ('p_mw', 'q_mvar'), 'load'),
+                                            ('load_dc', ('p_dc_mw', 'electrisim_p_rated_mw'), 'load'),
+                                            ('sgen', ('p_mw', 'q_mvar'), 'generation')):
+                df = net.get(table)
+                if df is None or not len(df):
+                    continue
+                rows = [k for k in df.index if not _electrisim_is_aux(df, k) and (table, k) not in stores]
+                drawn += [(table, rows, c, df.loc[rows, c].astype(float).copy(), profile) for c in columns if c in df.columns]
+
+            def _scale(load, generation):
+                for table, rows, column, values, profile in drawn:
+                    net[table].loc[rows, column] = values * (load if profile == 'load' else generation)
 
             # Lookup table: power flows on a grid of (load, generation) scales,
             # interpolated per hour. The grid spans what the profiles reach:
@@ -16665,31 +16720,16 @@ def economic_analysis(net, in_data, params):
             loss_grid = np.full((len(load_vals), len(gen_vals)), np.nan)
             for i, ls in enumerate(load_vals):
                 for j, gs in enumerate(gen_vals):
-                    if orig_load_p is not None:
-                        net.load['p_mw'] = orig_load_p * ls
-                        net.load['q_mvar'] = orig_load_q * ls
-                    if orig_sgen_p is not None:
-                        net.sgen['p_mw'] = orig_sgen_p * gs
-                        if orig_sgen_q is not None:
-                            net.sgen['q_mvar'] = orig_sgen_q * gs
+                    _scale(ls, gs)
                     try:
                         init_this = init if (i == 0 and j == 0) else "results"
-                        pp.runpp(net, algorithm=algorithm, calculate_voltage_angles=calculate_voltage_angles, init=init_this,
-                                 **_electrisim_enforce_q_lims_kw(net))
+                        _electrisim_runpp(net, algorithm=algorithm, calculate_voltage_angles=calculate_voltage_angles,
+                                          init=init_this, **_electrisim_enforce_q_lims_kw(net))
                         if net.converged:
                             loss_grid[i, j] = _economic_get_loss_mw(net)
                     except Exception:
                         pass  # left NaN: not counted, and said so below
-            if len(load_vals) == 1 and len(gen_vals) == 1:
-                losses_per_hour = np.full(time_steps, loss_grid[0, 0])
-            elif len(load_vals) == 1:
-                losses_per_hour = np.interp(gen_scale, gen_vals, loss_grid[0])
-            elif len(gen_vals) == 1:
-                losses_per_hour = np.interp(load_scale, load_vals, loss_grid[:, 0])
-            else:
-                from scipy.interpolate import RegularGridInterpolator
-                interp = RegularGridInterpolator((load_vals, gen_vals), loss_grid, method='linear')
-                losses_per_hour = interp(np.column_stack((load_scale, gen_scale)))
+            losses_per_hour = _economic_interpolate((load_vals, gen_vals), loss_grid, (load_scale, gen_scale))
             uncounted = int(np.count_nonzero(~np.isfinite(losses_per_hour)))
             if uncounted:
                 energy_warnings.append(
@@ -16698,13 +16738,7 @@ def economic_analysis(net, in_data, params):
                 )
             total_energy_period_mwh = float(np.nansum(np.maximum(losses_per_hour, 0)))
 
-            if orig_load_p is not None:
-                net.load['p_mw'] = orig_load_p
-                net.load['q_mvar'] = orig_load_q
-            if orig_sgen_p is not None:
-                net.sgen['p_mw'] = orig_sgen_p
-                if orig_sgen_q is not None:
-                    net.sgen['q_mvar'] = orig_sgen_q
+            _scale(1.0, 1.0)
             lifetime_years_econ = max(1, min(100, int(params.get('lifetime_years', 30))))
             total_energy_losses_period_mwh = round(total_energy_period_mwh, 4)
             # The lifetime is in years, so the period is scaled to one first:

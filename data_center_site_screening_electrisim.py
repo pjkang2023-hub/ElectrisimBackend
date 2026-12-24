@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from copy import deepcopy
+from itertools import combinations
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
@@ -72,6 +74,10 @@ def _load_indices_for_ids(net, load_ids: List[str]) -> List[int]:
 
 
 def _set_load_mw(net, load_idx: int, p_mw: float, power_factor: float) -> None:
+    # The size asked about is what the site draws: the load's own scaling is not applied on top
+    # (drawn with scaling 0.6, 1 MW was run as 0.6 and the headroom read 25.98 MW for 15.59).
+    if "scaling" in net.load.columns:
+        net.load.loc[load_idx, "scaling"] = 1.0
     pf = max(min(power_factor, 1.0), 0.01)
     q = p_mw * math.tan(math.acos(pf))
     net.load.loc[load_idx, "p_mw"] = max(p_mw, 0.0)
@@ -288,54 +294,40 @@ def _build_n1_cases(net, element_type: str) -> List[Dict[str, Any]]:
     return cases
 
 
-def _build_n11_cases(net, element_type: str) -> List[Dict[str, Any]]:
-    """Pairwise line + line / line + trafo outages (capped)."""
-    base = []
-    if element_type in ("line", "all"):
-        base.extend(
-            ("line", i)
-            for i in net.line.index
-            if net.line.loc[i, "in_service"]
-        )
-    trafos = []
-    if element_type in ("transformer", "all"):
-        trafos = [i for i in net.trafo.index if net.trafo.loc[i, "in_service"]]
+def _carried_mva(net) -> Dict[Tuple[str, int], float]:
+    """What each line, transformer and generator carries (MVA) in the network's solved load flow."""
+    out: Dict[Tuple[str, int], float] = {}
+    for typ, p, q in (("line", "p_from_mw", "q_from_mvar"), ("trafo", "p_hv_mw", "q_hv_mvar"),
+                      ("trafo3w", "p_hv_mw", "q_hv_mvar"), ("gen", "p_mw", "q_mvar")):
+        res = net[f"res_{typ}"]
+        for idx in res.index:
+            mva = math.hypot(float(res.at[idx, p]), float(res.at[idx, q]))
+            out[(typ, idx)] = mva if math.isfinite(mva) else 0.0
+    return out
 
-    pairs: List[Dict[str, Any]] = []
-    for i, (t1, e1) in enumerate(base):
-        for t2, e2 in base[i + 1 :]:
-            if len(pairs) >= N11_MAX_CASES:
-                return pairs
-            n1 = _contingency_friendly_name(
-                net,
-                net.line.loc[e1, "name"] if t1 == "line" else net.trafo.loc[e1, "name"],
-            )
-            n2 = _contingency_friendly_name(
-                net,
-                net.line.loc[e2, "name"] if t2 == "line" else net.trafo.loc[e2, "name"],
-            )
-            pairs.append(
-                {
-                    "name": f"N11_{n1}+{n2}",
-                    "outages": [(t1, e1), (t2, e2)],
-                    "tier": "N-1-1",
-                }
-            )
-        for e2 in trafos:
-            if len(pairs) >= N11_MAX_CASES:
-                return pairs
-            n1 = _contingency_friendly_name(
-                net, net.line.loc[e1, "name"] if t1 == "line" else net.trafo.loc[e1, "name"]
-            )
-            n2 = _contingency_friendly_name(net, net.trafo.loc[e2, "name"])
-            pairs.append(
-                {
-                    "name": f"N11_{n1}+Trafo_{n2}",
-                    "outages": [(t1, e1), ("trafo", e2)],
-                    "tier": "N-1-1",
-                }
-            )
-    return pairs
+
+def _build_n11_cases(net, element_type: str) -> Tuple[List[Dict[str, Any]], int]:
+    """
+    Every pair of the N-1 outages, and how many there are. Beyond N11_MAX_CASES, the pairs that
+    carry the most MVA in the drawn load flow. (Only lines with lines and with two-winding
+    transformers were paired: with "transformers" chosen nothing ran, and the column said 0.)
+    """
+    singles = _build_n1_cases(net, element_type)
+    pairs = list(combinations(singles, 2))
+    total = len(pairs)
+    if total > N11_MAX_CASES:
+        solved = deepcopy(net)
+        if _run_pf(solved):
+            mva = _carried_mva(solved)
+            weight = {id(c): mva.get((c["type"], c["element_idx"]), 0.0) for c in singles}
+            pairs.sort(key=lambda ab: -(weight[id(ab[0])] + weight[id(ab[1])]))
+        pairs = pairs[:N11_MAX_CASES]
+
+    def part(case):
+        return case["name"][len("Line_"):] if case["type"] == "line" else case["name"]
+
+    return [{"name": f"N11_{part(a)}+{part(b)}", "tier": "N-1-1",
+             "outages": [(a["type"], a["element_idx"]), (b["type"], b["element_idx"])]} for a, b in pairs], total
 
 
 def _headroom_mw(
@@ -375,15 +367,18 @@ def _violation_key(v: Dict[str, Any]) -> Tuple[str, str, bool]:
     return (v.get("kind"), v.get("id"), v.get("text") == "de-energised")
 
 
-def _contingency_violation_keys(net_template, cases, limits) -> Dict[str, set]:
-    """Per contingency, the violations present on this network (the site at 0 MW)."""
-    keys = {}
+def _contingency_violation_keys(net_template, cases, limits) -> List[Optional[set]]:
+    """
+    Per contingency, in the cases' order, the violations present on this network (the site at
+    0 MW); None where it does not solve. Not by name: nine generators all called "Generator"
+    shared the last one's.
+    """
+    keys: List[Optional[set]] = []
     for case in cases:
         net_c = deepcopy(net_template)
         for typ, eidx in case.get("outages") or [(case["type"], case["element_idx"])]:
             _apply_outage(net_c, {"type": typ, "element_idx": eidx})
-        if _run_pf(net_c):
-            keys[case.get("name", "")] = {_violation_key(v) for v in _count_violations(net_c, **limits)[1]}
+        keys.append({_violation_key(v) for v in _count_violations(net_c, **limits)[1]} if _run_pf(net_c) else None)
     return keys
 
 
@@ -393,20 +388,25 @@ def _run_contingency_batch(
     limits: Dict[str, Any],
     on_step=None,
     site_load: Optional[Dict[str, Any]] = None,
-    without_site: Optional[Dict[str, set]] = None,
+    without_site: Optional[List[Optional[set]]] = None,
     site_bus: Optional[str] = None,
-) -> Tuple[int, str, int, List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+) -> Tuple[int, str, List[str], List[str], List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """
     Worst contingency for the site. With without_site (violation keys per
     contingency at 0 MW), only what the site adds counts: an outage that cut
     off some unrelated spur flagged every site and size as needing an
     upgrade. Losing the site's own bus (site_bus) always counts.
+
+    Returns the worst count and its case, the cases that do not solve though they do
+    without the site, those that do not solve without it either, and the worst case's
+    violations and snapshot.
     """
     worst = 0
     worst_name = ""
     worst_details: List[Dict[str, Any]] = []
     worst_snap = None
-    failed = 0
+    failed: List[str] = []
+    failed_anyway: List[str] = []
     total = len(cases)
     for i, case in enumerate(cases, 1):
         if on_step and (i == 1 or i == total or i % 10 == 0):
@@ -417,15 +417,15 @@ def _run_contingency_batch(
                 _apply_outage(net_c, {"type": typ, "element_idx": eidx})
         else:
             _apply_outage(net_c, case)
+        there = without_site[i - 1] if without_site is not None else set()
         if not _run_pf(net_c):
-            failed += 1
+            (failed_anyway if there is None else failed).append(case.get("name", ""))
             continue
         n_v, details = _count_violations(net_c, **limits)
         if without_site is not None:
-            there = without_site.get(case.get("name", ""), set())
             details = [
                 v for v in details
-                if _violation_key(v) not in there
+                if _violation_key(v) not in (there or ())
                 or (v.get("text") == "de-energised" and v.get("id") == site_bus)
             ]
             n_v = len(details)
@@ -434,7 +434,23 @@ def _run_contingency_batch(
             worst_name = case.get("name", "")
             worst_details = details
             worst_snap = _dashboard_snapshot(net_c, worst_name or "Contingency", site_load)
-    return worst, worst_name, failed, worst_details, worst_snap
+    return worst, worst_name, failed, failed_anyway, worst_details, worst_snap
+
+
+def _unsolved_note(failed: List[str], failed_anyway: List[str]) -> str:
+    """What the outages that did not solve mean for a row's answer."""
+    def named(cases):
+        shown = ", ".join(re.sub(r"^N11_", "", c).replace("_", " ") for c in cases[:3])
+        return shown + (f" and {len(cases) - 3} more" if len(cases) > 3 else "")
+
+    notes = []
+    if failed:
+        notes.append(f"{len(failed)} outage(s) have no load flow solution at this size, though they do without the "
+                     f"site: {named(failed)}.")
+    if failed_anyway:
+        notes.append(f"{len(failed_anyway)} outage(s) do not solve even without the site, so they are not judged: "
+                     f"{named(failed_anyway)}.")
+    return " ".join(notes)
 
 
 def site_screening_analysis(net, params: Dict[str, Any]) -> str:
@@ -481,9 +497,9 @@ def site_screening_analysis(net, params: Dict[str, Any]) -> str:
         n1_cases = _build_n1_cases(net, element_type)
         if include_n11:
             _progress(params, "Preparing N-1-1 cases…")
-            n11_cases = _build_n11_cases(net, element_type)
+            n11_cases, n11_total = _build_n11_cases(net, element_type)
         else:
-            n11_cases = []
+            n11_cases, n11_total = [], 0
         _progress(params, f"Contingencies ready: {len(n1_cases)} N-1, {len(n11_cases)} N-1-1.")
 
         rows = []
@@ -509,7 +525,7 @@ def site_screening_analysis(net, params: Dict[str, Any]) -> str:
             # charged to it.
             _progress(params, f"{site_name} — contingencies without the site")
             n1_without_site = _contingency_violation_keys(net0, n1_cases, limits)
-            n11_without_site = _contingency_violation_keys(net0, n11_cases, limits) if n11_cases else {}
+            n11_without_site = _contingency_violation_keys(net0, n11_cases, limits) if n11_cases else []
             site_bus = _named(net, net.bus, int(net.load.loc[load_idx, "bus"]))[0]
 
             # The site's headroom does not depend on the size asked about: find
@@ -568,22 +584,25 @@ def site_screening_analysis(net, params: Dict[str, Any]) -> str:
                 case_n, case_details = _count_violations(net_case, **limits)
                 case_snap = _dashboard_snapshot(net_case, f"{label} — intact", _site_marker(net_case, load_idx))
                 site_mark = _site_marker(net_case, load_idx)
-                w_n1, n1_name, n1_fail, n1_details, n1_snap = _run_contingency_batch(
+                w_n1, n1_name, n1_fail, n1_unjudged, n1_details, n1_snap = _run_contingency_batch(
                     net_case, n1_cases, limits,
                     on_step=lambda i, n, label=label: _progress(params, f"{label} — N-1 {i}/{n}"),
                     site_load=site_mark, without_site=n1_without_site, site_bus=site_bus,
                 )
-                w_n11, n11_name, n11_fail, n11_details, n11_snap = (
+                w_n11, n11_name, n11_fail, n11_unjudged, n11_details, n11_snap = (
                     _run_contingency_batch(
                         net_case, n11_cases, limits,
                         on_step=lambda i, n, label=label: _progress(params, f"{label} — N-1-1 {i}/{n}"),
                         site_load=site_mark, without_site=n11_without_site, site_bus=site_bus,
                     )
-                    if n11_cases else (0, "", 0, [], None)
+                    if n11_cases else (0, "", [], [], [], None)
                 )
-                upgrade = headroom < mw or w_n1 > 0 or w_n11 > 0
-                if base_violations == 0 and (w_n1 > 0 or w_n11 > 0):
-                    upgrade = True
+                # An outage the network rides through without the site but not with it is the site's
+                # doing: it was only counted, and the answer still said no upgrade was likely.
+                upgrade = headroom < mw or w_n1 > 0 or w_n11 > 0 or bool(n1_fail or n11_fail)
+                notes = [_unsolved_note(n1_fail + n11_fail, n1_unjudged + n11_unjudged)]
+                if n11_total > len(n11_cases):
+                    notes.append(f"Double outages: the {len(n11_cases)} of {n11_total} pairs carrying the most MVA were run.")
 
                 rows.append(
                     {
@@ -596,10 +615,10 @@ def site_screening_analysis(net, params: Dict[str, Any]) -> str:
                         "worst_n11_violations": w_n11,
                         "n1_worst_case": n1_name,
                         "n11_worst_case": n11_name,
-                        "n1_failed_cases": n1_fail,
-                        "n11_failed_cases": n11_fail,
+                        "n1_failed_cases": len(n1_fail) + len(n1_unjudged),
+                        "n11_failed_cases": len(n11_fail) + len(n11_unjudged),
                         "upgrade_likely": upgrade,
-                        "notes": "",
+                        "notes": " ".join(n for n in notes if n),
                         "base_violation_details": base_details,
                         "base_snapshot": base_snap,
                         "case_violations": case_n,
@@ -618,6 +637,7 @@ def site_screening_analysis(net, params: Dict[str, Any]) -> str:
             "include_n11": include_n11,
             "n1_cases": len(n1_cases),
             "n11_cases": len(n11_cases),
+            "n11_cases_possible": n11_total,
             "upgrade_likely_count": sum(1 for r in rows if r.get("upgrade_likely")),
         }
 
