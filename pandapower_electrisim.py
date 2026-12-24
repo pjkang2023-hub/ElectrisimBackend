@@ -26,7 +26,7 @@ import weakref
 import der_electrisim
 import converter_rating
 
-from storage_q_capability import resolve_storage_pq
+from storage_q_capability import resolve_storage_pq, storage_rating_warning
 from sc_fault_location import (
     collect_fault_bus_refs,
     normalize_fault_bus_mode,
@@ -8042,6 +8042,9 @@ def create_other_elements(in_data,net,x, Busbars):
                 if stor_mask.any():
                     stor_idx = net.storage.index[stor_mask][0]
                     p_res, q_res, q_min_lim, q_max_lim = resolve_storage_pq(in_data[x])
+                    rating_note = storage_rating_warning(in_data[x])
+                    if rating_note:
+                        _electrisim_warn(net, rating_note)
                     net.storage.at[stor_idx, 'p_mw'] = p_res
                     net.storage.at[stor_idx, 'q_mvar'] = q_res
                     if q_min_lim is not None:

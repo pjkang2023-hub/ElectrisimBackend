@@ -288,3 +288,16 @@ def resolve_storage_pq(element_data):
         p_mw, q_mvar, sn_mva, element_data.get('watt_priority'))
 
     return p_mw, q_mvar, (lim[0] if lim else None), (lim[1] if lim else None)
+
+
+def storage_rating_warning(element_data):
+    """What a storage in service loses to its MVA rating, as a warning, or None where it runs as entered."""
+    if str(element_data.get('in_service', True)).strip().lower() in ('false', 'no', '0'):
+        return None
+    p, q, _, _ = resolve_storage_pq(element_data)
+    p_in, q_in, _, _ = resolve_storage_pq({**element_data, 'sn_mva': 0})
+    if math.hypot(p_in - p, q_in - q) <= 1e-6:
+        return None
+    label = element_data.get('userFriendlyName') or element_data.get('name')
+    return (f"Storage '{label}': {p_in:g} MW and {q_in:g} Mvar are above its {float(element_data['sn_mva']):g} MVA "
+            f"rating, so it runs at {p:.4g} MW and {q:.4g} Mvar.")
