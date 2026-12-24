@@ -731,7 +731,7 @@ class MicrogridTs:
         back first, then PV is curtailed. True when something changed.
         """
         net, pe = self.net, self.pe
-        actual = target = room = 0.0
+        actual = target = room = give = 0.0
         for rec in self.pcs:
             if rec['table'] != 'gen' or not rec['in_service'] or rec['index'] not in net.res_gen.index:
                 continue
@@ -741,6 +741,7 @@ class MicrogridTs:
             if obj is None:
                 # On a DC network: its window this step, its bus's batteries' and rectifiers' (_pcs_step_windows).
                 target += rec.get('p_max_step', rec['p_max_mw']) if p_ac >= 0 else rec['p_max_mw']
+                give += rec.get('p_max_step', rec['p_max_mw'])
                 continue
             p_dc = pe._electrisim_dc_dc_input_power(p_ac, rec['eta'], rec['p_nl_mw'])
             avail = available_w(obj, p_dc * 1e6, self.dt) / 1e6
@@ -749,6 +750,7 @@ class MicrogridTs:
             # stayed shed. Charging, what its store can take at its present output, as before.
             can = pe._electrisim_stage_output(avail, rec['eta'], rec['p_nl_mw'])
             target += rec['p_max_step'] if rec.get('p_max_step') is not None and p_ac >= 0 else can
+            give += rec['p_max_step'] if rec.get('p_max_step') is not None else max(can, 0.0)
             # What its store could take this step at its rating: in a surplus, the island's limit. An idle
             # PCS (0 MW) counted its discharge window, so a full set of stations read as room to spare and
             # the slack PCS's battery took the surplus past its window.
@@ -761,15 +763,19 @@ class MicrogridTs:
         # Settled just inside the window, between 3 and 1 tolerances under it: settled on it, within
         # a tolerance either side, a battery left at its floor ran some joules past it over a minute.
         tol = 1e-7
-        aim = target - 2 * tol
-        if actual > target - tol and actual > 0:
+        # What the island can still give: its PCS's, and its generators' up to their limits. Without
+        # the generators', load over-shed once the batteries were empty stayed shed beside turbines
+        # with room to spare. Whatever the PCS's sign now: over-shed, one a hair into charging was
+        # judged by what it could take, and the load stayed shed.
+        margin = give - actual + self._machine_room_mw()
+        if margin < tol and actual > 0:
             # Short: the 800 V stores take their buses' load from the rectifiers first; then shed load.
-            if self.shed >= 1.0 and self._hand_over(actual - aim):
+            if self.shed >= 1.0 and self._hand_over(2 * tol - margin):
                 return True
-            self.shed = max(self.shed - (actual - aim) / self._sheddable_mw(), 0.0)
-        elif actual < target - 3 * tol and self.shed < 1.0 and target > 0:
-            self.shed = min(self.shed + (aim - actual) / self._sheddable_mw(), 1.0)
-        elif actual < target - 3 * tol and self._hand_back(aim - actual):
+            self.shed = max(self.shed - (2 * tol - margin) / self._sheddable_mw(), 0.0)
+        elif margin > 3 * tol and self.shed < 1.0:
+            self.shed = min(self.shed + (margin - 2 * tol) / self._sheddable_mw(), 1.0)
+        elif margin > 3 * tol and self._hand_back(margin - 2 * tol):
             # Room again: the stores give back what the PCS can carry.
             return True
         elif actual < target - tol and target <= 0:
@@ -805,6 +811,19 @@ class MicrogridTs:
         for i, p in self.base_dc.items():
             self._set_dc_load(i, p * self.shed)
         return True
+
+    def _machine_room_mw(self):
+        """
+        What the island's generators can give above their present output: they share its power with the
+        PCS by droop. None counted with several islands - the PCS's limits are summed over them, and one
+        island's generator is no help to another.
+        """
+        islands = getattr(self.net, 'electrisim_island_gens', None) or {}
+        if len(islands) != 1:
+            return 0.0
+        gen = self.net.res_gen
+        return sum(max(g['p_max'] - float(gen.at[g['index'], 'p_mw']), 0.0)
+                   for g in next(iter(islands.values())) if g['index'] in gen.index)
 
     def _sheddable_mw(self):
         """

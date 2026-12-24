@@ -21,6 +21,7 @@ except ImportError:
 _OPENDER_AVAILABLE = False
 try:
     from opender import DER_BESS
+    from opender.active_power_support_funcs.p_funcs_bess import DesiredActivePowerBESS
     _OPENDER_AVAILABLE = True
 except ImportError:
     DER_BESS = None
@@ -91,9 +92,26 @@ def _freq_scale_kwargs(frequency_hz):
     }
 
 
-def _pf_excitation(lagging):
-    """OpenDER CONST_PF_EXCITATION: INJ = leading/capacitive, ABS = lagging/inductive."""
-    return 'ABS' if lagging else 'INJ'
+def _pf_excitation(lagging, charging=False):
+    """
+    OpenDER CONST_PF_EXCITATION for a Q absorbed (lagging) or injected (leading).
+
+    OpenDER takes Q from its signed P: INJ injects while discharging and absorbs
+    while charging, ABS the other way round.
+    """
+    return 'ABS' if bool(lagging) != bool(charging) else 'INJ'
+
+
+def _reinitialize_bess(der):
+    """
+    Reset an OpenDER battery, keeping it one.
+
+    DER.reinitialize() gives every model the plain generator's active power
+    stage, which knows no demand: a battery then ran at full discharge whatever
+    it was asked, and its Q followed that power.
+    """
+    der.reinitialize()
+    der.activepowerfunc = DesiredActivePowerBESS(der)
 
 
 def _configure_opender_from_storage(storage_el, frequency_hz, olrt_s):
@@ -174,7 +192,8 @@ def _configure_opender_from_storage(storage_el, frequency_hz, olrt_s):
             pass
     elif inv_mode == 'FIXED_Q':
         kwargs['CONST_Q_MODE_ENABLE'] = True
-        kwargs['CONST_Q'] = _sf(storage_el.get('q_mvar'), 0.0) * 1e6 / max(va_max_w, 1.0)
+        # OpenDER: + inject; Electrisim: + absorb.
+        kwargs['CONST_Q'] = -_sf(storage_el.get('q_mvar'), 0.0) * 1e6 / max(va_max_w, 1.0)
         kwargs['CONST_Q_RT'] = olrt
 
     return kwargs, p_max_mw
@@ -190,15 +209,17 @@ def _update_opender_pf_modes(der, storage_el, p_mw):
         mag_raw = storage_el.get('pf', 1.0)
     mode = storage_el.get('pf_charge_q_mode') if charging else storage_el.get('pf_q_mode')
     if not mode:
-        mode = 'lagging'
+        mode = storage_el.get('pf_q_mode') or 'lagging'
     try:
         pf_mag = abs(float(mag_raw))
+        if float(mag_raw) < 0:
+            mode = 'leading'
     except (TypeError, ValueError):
         pf_mag = 1.0
     pf_mag = max(0.5, min(1.0, pf_mag))
     lagging = str(mode).lower() != 'leading'
     der.der_file.CONST_PF = pf_mag
-    der.der_file.CONST_PF_EXCITATION = _pf_excitation(lagging)
+    der.der_file.CONST_PF_EXCITATION = _pf_excitation(lagging, charging)
 
 
 def _resolve_bus_name(poc_ref, bus_map):
@@ -517,7 +538,7 @@ def bess_dispatch_reversal(in_data, params):
             opender_inv_settings, frequency_hz, olrt_s)
         DER_BESS.t_s = dt
         der = DER_BESS(**der_kwargs)
-        der.reinitialize()
+        _reinitialize_bess(der)
 
     _ensure_snapshot_voltages(execute_dss_command)
     v_init = _read_bus_v_pu(poc_bus_name)
@@ -569,6 +590,7 @@ def bess_dispatch_reversal(in_data, params):
         )
 
     converged_all = True
+    der_has_q = str(opender_inv_settings.get('inv_control_mode') or 'NONE').upper() in ('FIXED_PF', 'FIXED_Q', 'VOLTVAR')
     v_last = v_init
     trip_warned = False
     for step in range(n_steps):
@@ -600,8 +622,10 @@ def bess_dispatch_reversal(in_data, params):
                     'Active power follows the P command; Q uses the Storage inverter settings.'
                 )
                 trip_warned = True
-            # Curve Q is the study command. OpenDER Q only when following inverter / Volt-VAR.
-            if q_source == 'inverter' and abs(kvar_der) > max(1.0, 0.02 * abs(p_cmd_mw) * 1000.0):
+            # Curve Q is the study command. OpenDER's Q, however small, when following an inverter
+            # function it models: below 2 % of P it once gave way to the set Q, so a small Volt-VAR
+            # answer was lost and one near the threshold jumped between the two. Tripped, it has none.
+            if q_source == 'inverter' and der_has_q and der.der_status != 'Trip':
                 q_req_mvar = -kvar_der / 1000.0
 
         p_app_mw, q_app_mvar = resolve_storage_operating_pq(
