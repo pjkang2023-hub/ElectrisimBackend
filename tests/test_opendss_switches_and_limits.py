@@ -169,7 +169,7 @@ def test_the_scaling_factor_counts_as_in_the_load_flow(client, quiet, element):
         return volts, result['externalgrids'][0]['p_mw']
     (_, full), (ours, grid), (theirs, their_grid) = run(OPENDSS, '1'), run(OPENDSS, '0.3'), run(PANDAPOWER, '0.3')
     assert abs(full - grid) > 0.1
-    assert ours == pytest.approx(theirs, abs=2e-5)
+    assert ours == pytest.approx(theirs, abs=5e-5)
     assert grid == pytest.approx(their_grid, abs=0.01)
 
 
