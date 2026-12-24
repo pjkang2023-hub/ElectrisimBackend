@@ -227,6 +227,7 @@ def simulation():
         if isinstance(bess_rev_params, dict) and bess_rev_params.get('typ') == 'BessDispatchReversalOpenDss':
             user_email = bess_rev_params.get('user_email', 'unknown@user.com')
             _console(f"=== BESS DISPATCH REVERSAL REQUESTED BY USER: {user_email} ===")
+            _drop_null_text(in_data)
             response_data = opender_electrisim.bess_dispatch_reversal(in_data, bess_rev_params)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:

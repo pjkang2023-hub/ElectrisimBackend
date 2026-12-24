@@ -179,6 +179,66 @@ def _ac_thevenin(net, warnings_out):
         return {}
 
 
+class SharedAcSource:
+    """
+    The AC source behind each AC bus's diode bridges: one electromotive force
+    behind the bus's short-circuit impedance, the bridges behind their own
+    reactors on it. Given the whole of that impedance each, four rectifiers on
+    a bus drew on a source four times too strong - 103 kA of a DC fault where
+    69 kA is right. ``users``: how many bridges each AC bus feeds; one alone
+    keeps the impedance in its own branches.
+    """
+
+    def __init__(self, ckt, users, w):
+        self.ckt, self.users, self.w = ckt, users, w
+        self.buses = {}
+
+    def bridge(self, label, ac_bus, p_node, rk, xk, r_own, x_own, amp, phase0, v0=0.0):
+        """One bridge's AC side, from its source to its diodes on ``p_node`` and the negative pole."""
+        ckt, w = self.ckt, self.w
+        ac = lambda k: (amp, w, phase0 - k * 2.0 * math.pi / 3.0)       # noqa: E731
+        shared = self.users.get(ac_bus, 0) > 1 and (rk > 0 or xk > 0)
+        if not shared:
+            neutral = ckt.node(f'{label} AC neutral', v0)
+        else:
+            if ac_bus not in self.buses:
+                neutral = ckt.node(f'{label} AC bus neutral', v0)
+                terminals = []
+                for k in range(3):
+                    terminals.append(ckt.node(f'{label} AC bus phase {"abc"[k]}', v0))
+                    ckt.add_rl(neutral, terminals[k], rk, xk / w, ac=ac(k))
+                self.buses[ac_bus] = (neutral, terminals)
+            neutral, terminals = self.buses[ac_bus]
+        ckt.add_r(neutral, p_node, R_BIAS)
+        ckt.add_r(neutral, 0, R_BIAS)
+        for k in range(3):
+            x = ckt.node(f'{label} phase {"abc"[k]}', v0)
+            if shared:
+                ckt.add_rl(terminals[k], x, r_own, x_own / w)
+            else:
+                ckt.add_rl(neutral, x, rk + r_own, (xk + x_own) / w, ac=ac(k))
+            ckt.add_diode(x, p_node)
+            ckt.add_diode(0, x)
+
+
+def upstream_note(net, ac_buses):
+    """
+    A note when bridges are on several AC buses of one AC network: each bus's
+    source is its own short-circuit impedance, so what they share above it
+    (a transformer, the grid) is counted for each. '' when there is none.
+    """
+    buses = sorted(set(int(b) for b in ac_buses))
+    if len(buses) < 2:
+        return ''
+    graph = pe.top.create_nxgraph(net, respect_switches=True)
+    for i, b in enumerate(buses):
+        if b in graph and set(buses[i + 1:]) & set(pe.top.connected_component(graph, b)):
+            return ('The rectifiers are on several AC buses of one AC network. Each bus has its own short-circuit '
+                    'impedance; what the buses share above it is not modelled as shared, so a DC fault fed from '
+                    'more than one of them is somewhat overstated.')
+    return ''
+
+
 class _Builder:
     """The circuit of a DC network in its load-flow state, and what each branch is."""
 
@@ -195,6 +255,7 @@ class _Builder:
         self._terminals = {}      # (table, index, bus) -> its node beyond its breaker
         self.stiff_caps = []      # (bus, R to it, C, label): capacitors with no ESR or ESL, on a bus through R alone
         self.diodes = []          # (record, its RL branch): the DC diodes
+        self._ac_source = None    # the AC buses' sources behind the diode bridges, built once
 
     def _v(self, bus):
         return self.v_bus[bus]
@@ -222,6 +283,9 @@ class _Builder:
         self._loads()
         self._converters()
         self._pcs_on_dc_networks()
+        note = upstream_note(net, self._bridge_users())
+        if note:
+            self.warnings.append(note)
         self._dc_dc_capacitors()
         self._ders()
         self._tie_isolated()
@@ -384,12 +448,29 @@ class _Builder:
         if defaulted:
             self.warnings.append(DEFAULT_INPUT_WARNING.format(', '.join(defaulted)))
 
+    def _bridge_users(self):
+        """How many diode bridges each AC bus feeds: the VSCs' and the PCS's (not an island's, whose source is their mates')."""
+        net, users = self.net, {}
+        for vi in (net.vsc.index if 'vsc' in net else []):
+            if (bool(net.vsc.at[vi, 'in_service']) and int(net.vsc.at[vi, 'bus_dc']) in self.bus_node
+                    and not ('electrisim_aux' in net.vsc.columns and net.vsc.at[vi, 'electrisim_aux'] == True)):
+                b = int(net.vsc.at[vi, 'bus'])
+                users[b] = users.get(b, 0) + 1
+        for r in getattr(net, 'electrisim_pcs', None) or []:
+            if r.get('dc_bus') is not None and r['in_service'] and r['dc_bus'] in self.bus_node and r.get('island') is None:
+                users[r['bus']] = users.get(r['bus'], 0) + 1
+        return users
+
+    def _ac_sources(self):
+        if self._ac_source is None:
+            self._ac_source = SharedAcSource(self.ckt, self._bridge_users(), 2.0 * math.pi * self.f_hz)
+        return self._ac_source
+
     def _converters(self):
         net, ckt = self.net, self.ckt
         if 'vsc' not in net or not len(net.vsc):
             return
         thevenin = None
-        w = 2.0 * math.pi * self.f_hz
         for vi in net.vsc.index:
             bus_dc = int(net.vsc.at[vi, 'bus_dc'])
             if not bool(net.vsc.at[vi, 'in_service']) or bus_dc not in self.bus_node:
@@ -406,8 +487,6 @@ class _Builder:
             label = _label(net, 'vsc', vi)
             ac_bus = int(net.vsc.at[vi, 'bus'])
             rk, xk = thevenin.get(ac_bus, (0.0, 0.0))
-            r_ac = rk + _f(net.vsc.at[vi, 'r_ohm'])
-            x_ac = xk + _f(net.vsc.at[vi, 'x_ohm'])
             vm = _f(net.res_bus.at[ac_bus, 'vm_pu'], 1.0) if ac_bus in net.res_bus.index else 1.0
             v_ll = vm * float(net.bus.at[ac_bus, 'vn_kv']) * 1e3
             amp = math.sqrt(2.0 / 3.0) * v_ll
@@ -417,14 +496,8 @@ class _Builder:
                                      f"line voltage ({math.sqrt(2) * v_ll / 1e3:.3g} kV), so its diodes conduct before the fault.")
             phase0 = math.radians(_f(self.params.get('fault_angle_deg'), 0.0))
             p_node = ckt.node(f'{label} DC+')
-            neutral = ckt.node(f'{label} AC neutral')
-            ckt.add_r(neutral, p_node, R_BIAS)
-            ckt.add_r(neutral, 0, R_BIAS)
-            for k_ph in range(3):
-                x = ckt.node(f'{label} phase {"abc"[k_ph]}')
-                ckt.add_rl(neutral, x, r_ac, x_ac / w, ac=(amp, w, phase0 - k_ph * 2.0 * math.pi / 3.0))
-                ckt.add_diode(x, p_node)
-                ckt.add_diode(0, x)
+            self._ac_sources().bridge(label, ac_bus, p_node, rk, xk, _f(net.vsc.at[vi, 'r_ohm']),
+                                      _f(net.vsc.at[vi, 'x_ohm']), amp, phase0)
             term, _ = self._terminal('vsc', vi, bus_dc, 0.0)
             col = lambda c: _f(net.vsc.at[vi, c]) if c in net.vsc.columns else 0.0
             # Its DC-link capacitor on its bridge's DC rail, its ESR and ESL with its DC resistance in
@@ -472,6 +545,7 @@ class _Builder:
             v_ll = vm * float(net.bus.at[ac_bus, 'vn_kv']) * 1e3
             z_own = (rec['vn_kv'] * 1e3) ** 2 / (rec['s_rated'] * 1e6)
             r_ac, x_ac = 0.01 * z_own, 0.15 * z_own
+            rk = xk = 0.0
             mates = [m for m in islands.get(rec.get('island'), []) if m is not rec]
             if rec.get('island') is not None:
                 s_lim = sum(m['k'] * m['s_rated'] for m in mates) * 1e6
@@ -485,20 +559,14 @@ class _Builder:
                 if thevenin is None:
                     thevenin = _ac_thevenin(net, self.warnings)
                 rk, xk = thevenin.get(ac_bus, (0.0, 0.0))
-                r_ac, x_ac = r_ac + rk, x_ac + xk
             amp = math.sqrt(2.0 / 3.0) * v_ll
             v_dc = self._v(bus_dc)
             label = rec['label']
             phase0 = math.radians(_f(self.params.get('fault_angle_deg'), 0.0))
             p_node = ckt.node(f'{label} DC+')
-            neutral = ckt.node(f'{label} AC neutral')
-            ckt.add_r(neutral, p_node, R_BIAS)
-            ckt.add_r(neutral, 0, R_BIAS)
-            for k_ph in range(3):
-                x = ckt.node(f'{label} phase {"abc"[k_ph]}')
-                ckt.add_rl(neutral, x, r_ac, x_ac / w, ac=(amp, w, phase0 - k_ph * 2.0 * math.pi / 3.0))
-                ckt.add_diode(x, p_node)
-                ckt.add_diode(0, x)
+            # (An island's bridges have each their mates' source: none of it is shared.)
+            source = self._ac_sources() if rec.get('island') is None else SharedAcSource(ckt, {}, w)
+            source.bridge(label, ac_bus, p_node, rk, xk, r_ac, x_ac, amp, phase0)
             term = self.bus_node[bus_dc]
             r_out = 1e-4 + rec.get('dc_link_esr_mohm', 0.0) * 1e-3
             l_out = rec.get('dc_link_esl_uh', 0.0) * 1e-6

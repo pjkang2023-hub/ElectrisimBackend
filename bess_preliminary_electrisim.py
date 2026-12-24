@@ -1019,6 +1019,9 @@ def _restore_storage(net, snap):
         net.storage.at[idx, 'q_mvar'] = q_mvar
 
 
+Q_LIMIT_HALVINGS = 10
+
+
 def _bisect_available_q(net, params, p_each, q_sign):
     """Largest feasible |Q| at a fixed P and tap. Mutates then restores storage
     dispatch (no deepcopy). q_sign -1 = capacitive, +1 = inductive."""
@@ -1046,7 +1049,8 @@ def _bisect_available_q(net, params, p_each, q_sign):
         lo, hi = 0.0, q_hi
         best_q = r0['q_poc_mvar']
         limiter = r_hi.get('limiting_element')
-        for _ in range(6):
+        # To 0.1 % of the rating's Q: at 6 halvings the limits came out up to 1.6 % short.
+        for _ in range(Q_LIMIT_HALVINGS):
             mid = 0.5 * (lo + hi)
             rt = _dispatch_trial(net, params, p_each, q_sign * mid)
             if rt is None:
