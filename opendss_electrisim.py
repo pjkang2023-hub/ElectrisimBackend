@@ -2271,6 +2271,31 @@ def create_other_elements(in_data, dss, BusbarsDictVoltage, BusbarsDictConnectio
             circuit_source_element_name)
 
 # Individual element creation functions - OpenDSS single-phase elements
+def _element_scaling(element_data):
+    """The element's scaling factor, which multiplies its P and Q as in the load flow (pandapower's); 1 where none is entered."""
+    value = _opendss_float(element_data.get('scaling'), 1.0)
+    return value if math.isfinite(value) else 1.0
+
+
+def _storage_soc_percent(element_data):
+    """
+    A storage's state of charge (%), 50 where none is entered, as in the load flow. OpenDSS's own default is 100, at
+    which a storage told to charge sits idle.
+    """
+    value = _opendss_float(element_data.get('soc_percent'), 50.0)
+    return min(max(value, 0.0), 100.0) if math.isfinite(value) else 50.0
+
+
+def _storage_idle_note(req, p_mw):
+    """Why a storage that was to run at req['p_mw'] sits idle at p_mw, or '' where it runs."""
+    req_p = float(req.get('p_mw') or 0.0)
+    if not (abs(req_p) > 0.05 and abs(p_mw) < 0.15 * abs(req_p)):
+        return ''
+    return (f'Idling at {p_mw:.3f} MW instead of requested {"charging" if req_p > 0 else "discharging"} {abs(req_p):g} MW. '
+            f'OpenDSS blocks charge at 100% SOC and discharge at reserve; '
+            f'idling load is {float(req.get("pct_idling_kw") or 1):g}% of kWRated.')
+
+
 def create_load_1ph_element(dss, element_data, element_name, element_id, BusbarsDictVoltage, BusbarsDictConnectionToName, LoadsDict, LoadsDictId, created_elements, execute_dss_command=None):
     if element_name in created_elements:
         return
@@ -3013,8 +3038,9 @@ def create_load_element(dss, element_data, element_name, element_id, BusbarsDict
             q_mvar_raw = element_data.get('q_mvar')
             
             # Convert to float
-            p_mw = float(p_mw_raw)
-            q_mvar = float(q_mvar_raw)
+            scaling = _element_scaling(element_data)
+            p_mw = float(p_mw_raw) * scaling
+            q_mvar = float(q_mvar_raw) * scaling
         
         # Convert to kW and kVar
         p_kw = p_mw * 1000
@@ -3209,8 +3235,9 @@ def create_static_generator_element(dss, element_data, element_name, element_id,
                 q_mvar_raw = element_data.get('q_mvar')
 
             # Convert to float
-            p_mw = float(p_mw_raw)
-            q_mvar = float(q_mvar_raw)
+            scaling = _element_scaling(element_data)
+            p_mw = float(p_mw_raw) * scaling
+            q_mvar = float(q_mvar_raw) * scaling
             
             # Convert to kW and kVar
             p_kw = p_mw * 1000
@@ -3312,8 +3339,9 @@ def create_generator_element(dss, element_data, element_name, element_id, Busbar
         cos_phi_raw = element_data.get('cos_phi', 0.85)
 
         # Convert to float
-        p_mw = float(p_mw_raw)
-        q_mvar = float(q_mvar_raw)
+        scaling = _element_scaling(element_data)
+        p_mw = float(p_mw_raw) * scaling
+        q_mvar = float(q_mvar_raw) * scaling
         vm_pu = float(vm_pu_raw)
         cos_phi = float(cos_phi_raw)
         
@@ -4543,6 +4571,9 @@ def create_storage_element(dss, element_data, element_name, element_id, BusbarsD
                     _opendss_warn(note)
             except Exception:
                 pass
+            # After the rating, as the load flow does.
+            scaling = _element_scaling(element_data)
+            p_mw, q_mvar = p_mw * scaling, q_mvar * scaling
             
             # Convert to kW and kVar (OpenDSS uses kW/kvar)
             p_kw = p_mw * 1000
@@ -4602,17 +4633,8 @@ def create_storage_element(dss, element_data, element_name, element_id, BusbarsD
                             energy_suffix += f" kWhrated={kWhrated}"
                     except (TypeError, ValueError):
                         kWhrated = 0.0
-                soc_percent = element_data.get('soc_percent')
-                soc_for_new = None
-                if soc_percent is not None:
-                    try:
-                        soc_for_new = float(soc_percent)
-                        if 0 <= soc_for_new <= 100:
-                            energy_suffix += f" %stored={soc_for_new}"
-                        else:
-                            soc_for_new = None
-                    except (TypeError, ValueError):
-                        soc_for_new = None
+                pct_stored = _storage_soc_percent(element_data)
+                energy_suffix += f" %stored={pct_stored}"
 
                 qcap_suffix = ''
                 if _storage_qcap_truthy(element_data.get('reactive_capability_curve')):
@@ -4656,14 +4678,7 @@ def create_storage_element(dss, element_data, element_name, element_id, BusbarsD
                 follow_up_cmds = []
                 
                 # soc_percent -> %stored (state of charge)
-                soc_percent = element_data.get('soc_percent')
-                if soc_percent is not None:
-                    try:
-                        pct_stored = float(soc_percent)
-                        if 0 <= pct_stored <= 100:
-                            follow_up_cmds.append(f'Storage.{element_name}.%stored={pct_stored}')
-                    except (TypeError, ValueError):
-                        pass
+                follow_up_cmds.append(f'Storage.{element_name}.%stored={pct_stored}')
                 
                 # min_e_mwh / max_e_mwh -> %reserve (percent of rated kWh held in reserve)
                 # Skip when pct_reserve >= 100% as that would block all discharge
@@ -6318,7 +6333,7 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                     if elem.get('p_kw') not in (None, ''):
                         p_set_mw = float(elem.get('p_kw') or 0) / 1000.0
                     else:
-                        p_set_mw = float(elem.get('p_mw', 0) or 0)
+                        p_set_mw = float(elem.get('p_mw', 0) or 0) * _element_scaling(elem)
                     break
             try:
                 bus_names = dss.CktElement.BusNames()
@@ -6899,17 +6914,9 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                                     req = _dreq
                                     break
                             if req is not None:
-                                req_p = float(req.get('p_mw') or 0.0)
-                                if abs(req_p) > 0.05 and abs(p_mw) < 0.15 * abs(req_p):
-                                    idling_pct = float(req.get('pct_idling_kw') or 1)
-                                    uf = req.get('user_name') or storage_name
-                                    storage_note = (
-                                        f'Idling at {p_mw:.3f} MW instead of requested '
-                                        f'{"charging" if req_p > 0 else "discharging"} {abs(req_p):g} MW. '
-                                        f'OpenDSS blocks charge at 100% SOC and discharge at reserve; '
-                                        f'idling load is {idling_pct:g}% of kWRated.'
-                                    )
-                                    _opendss_warn(f"Storage '{uf}': {storage_note}")
+                                storage_note = _storage_idle_note(req, p_mw)
+                                if storage_note:
+                                    _opendss_warn(f"Storage '{req.get('user_name') or storage_name}': {storage_note}")
 
                             storage = StorageOut(
                                 name=frontend_name, 
@@ -8001,6 +8008,7 @@ def _dg_scale_der(el, kw, kva=None):
     """Scale a DER element's power rating in-place for screening."""
     typ = str(el.get('typ', ''))
     kw = float(kw)
+    el['scaling'] = 1.0         # the size asked for is the size screened
     if typ.startswith('PVSystem'):
         el['pmpp'] = kw
         el['kva'] = float(kva) if kva is not None else max(kw * 1.1, kw)
@@ -8065,6 +8073,12 @@ def _dg_build_and_solve(in_data, frequency, controlmode='Time'):
                 break
         bus_metrics, line_metrics, source_p_kw = _dg_collect_metrics(
             dss, BusbarsDictConnectionToName, LinesDict, LinesDictId, ExternalGridsDict)
+        for name, req in _opendss_storage_dispatch.items() if converged else ():
+            dss.Circuit.SetActiveElement(f'Storage.{name}')
+            if dss.CktElement.Enabled():
+                note = _storage_idle_note(req, sum(dss.CktElement.TotalPowers()[0::2]) / 1000.0)
+                if note:
+                    _opendss_warn(f"Storage '{req['user_name']}': {note}")
         return {
             'ok': True,
             'converged': converged,

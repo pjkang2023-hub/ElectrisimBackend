@@ -416,6 +416,8 @@ def _build_circuit(in_data, frequency_hz):
     )
     if 'basefreq=' not in circuit_cmd.lower():
         circuit_cmd = f'{circuit_cmd} basefreq={frequency_hz}'
+    # Before the circuit: its source and lines take the frequency set then, which was the last study's.
+    execute_dss_command(f'set DefaultBaseFrequency={frequency_hz}')
     execute_dss_command(circuit_cmd)
     BusbarsDictVoltage, BusbarsDictConnectionToName = ods.create_busbars(work, dss, False, opendss_commands)
     element_dicts = ods.create_other_elements(
@@ -483,6 +485,7 @@ def bess_dispatch_reversal(in_data, params):
         # Disable native OpenDSS InvControl; OpenDER owns P/Q in co-simulation.
         study_storage['inv_control_mode'] = 'NONE'
     study_storage['p_mw'] = p_start_mw
+    study_storage['scaling'] = 1.0      # the ramp's powers are those asked for
     storage_key = None
     for k, v in clean.items():
         if not isinstance(v, dict):

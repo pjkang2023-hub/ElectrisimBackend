@@ -1,13 +1,14 @@
 """
 Four faults the CIGRE benchmark found in the OpenDSS studies (24 Dec 2026): open line switches ignored, 0 V on the first
 run after a start or a change of frequency, a storage cut to its MVA rating without a word, and generators held to a
-reactive power limit nobody entered. The open line's results are checked against pandapower's.
+reactive power limit nobody entered. Then two more: the scaling factor ignored, and a storage with no state of charge taken as full. The open line's results are checked against pandapower's.
 """
 import json
 
 import opendssdirect as dss
 import pytest
 
+import opender_electrisim as oe
 import opendss_electrisim as od
 from test_pcs import GRID, LINE, LOAD, _bus, _post
 
@@ -102,6 +103,20 @@ def test_the_first_run_after_a_change_of_frequency_has_a_voltage(quiet, before, 
     assert first['source_p_kw'] == pytest.approx(again['source_p_kw'], rel=1e-6)
 
 
+def test_the_battery_reversal_takes_its_own_frequency(quiet):
+    def run(before):
+        network = {k: v for k, v in _ring(OPENDSS, _battery(sn_mva='1', scaling='0.5')).items() if k != '0'}
+        dss.Basic.ClearAll()
+        dss.Text.Command(f'set DefaultBaseFrequency={before}')
+        with quiet():
+            return json.loads(oe.bess_dispatch_reversal(network, {
+                'storage_id': 'cell-bat', 'poc_bus_id': 'b', 'p_start_mw': 0.6, 'p_end_mw': -0.6, 'pre_hold_s': 1, 'ramp_s': 1,
+                'post_hold_s': 1, 'dt': 0.5, 'frequency': 50, 'engine': 'opendss'}))
+    after_60, after_50 = run('60'), run('50')
+    assert after_60['bus_voltage'] == after_50['bus_voltage']
+    assert after_50['p_mw'][0]['values'][0] == pytest.approx(0.6)       # as asked for, not scaled
+
+
 def test_a_dead_circuit_is_not_a_solution():
     dss.Basic.ClearAll()
     for command in ('set DefaultBaseFrequency=60', 'New Circuit.c bus1=a basekv=20 Mvasc3=1000', 'set DefaultBaseFrequency=50',
@@ -131,3 +146,54 @@ def test_a_generator_holds_its_voltage_whatever_the_reactive_power(client, quiet
     ours, result = _volts(client, quiet, _ring(OPENDSS, machine, heavy))
     assert result['generators'][0]['q_mvar'] > 11                   # past the 10 Mvar it used to stop at
     assert ours['b'] == pytest.approx(1.05, abs=1e-3)
+
+
+def _sgen(**more):
+    return {'typ': 'Static Generator0', 'name': 'sg', 'id': 'cell-sg', 'userFriendlyName': 'SG', 'bus': 'c', 'p_mw': '4', 'q_mvar': '1',
+            'sn_mva': '5', 'type': 'wye', 'rx': '0.1', 'k': '1.1', 'generator_type': 'current_source',
+            'lrc_pu': '0', 'max_ik_ka': '0', 'current_source': 'true', 'in_service': 'true', **more}
+
+
+def _gen(**more):
+    return {'typ': 'Generator0', 'name': 'gen1', 'id': 'cell-gen1', 'userFriendlyName': 'G', 'bus': 'b', 'p_mw': '5', 'q_mvar': '0',
+            'vm_pu': '1.01', 'sn_mva': '6', 'cos_phi': '0.85', 'xdss_pu': '0.2', 'rdss_ohm': '0.01', 'vn_kv': '20',
+            'pg_percent': '0', 'power_station_trafo': '', 'in_service': 'true', **more}
+
+
+@pytest.mark.parametrize('element', [
+    lambda **k: {**_load('big', 'b', 6), **k}, _sgen, _gen, lambda **k: _battery(sn_mva='1', **k),
+    lambda **k: _battery(p_mw='0.6', **k)], ids=['load', 'static generator', 'generator', 'storage', 'storage above its rating'])
+def test_the_scaling_factor_counts_as_in_the_load_flow(client, quiet, element):
+    def run(study, scaling):
+        volts, result = _volts(client, quiet, _ring(study, element(scaling=scaling)))
+        return volts, result['externalgrids'][0]['p_mw']
+    (_, full), (ours, grid), (theirs, their_grid) = run(OPENDSS, '1'), run(OPENDSS, '0.3'), run(PANDAPOWER, '0.3')
+    assert abs(full - grid) > 0.1
+    assert ours == pytest.approx(theirs, abs=2e-5)
+    assert grid == pytest.approx(their_grid, abs=0.01)
+
+
+@pytest.mark.parametrize('empty', [None, '', 'None', float('nan')])
+def test_a_storage_with_no_state_of_charge_runs(quiet, empty):
+    with quiet():
+        solved = lambda **more: od._dg_build_and_solve(
+            {k: v for k, v in _ring(OPENDSS, _battery(p_mw='0.6', sn_mva='1', **more)).items() if k != '0'}, '50', 'Static')
+        half, none = solved(), solved(soc_percent=empty)
+        assert not od._opendss_warnings
+        full = solved(soc_percent='100')
+    assert none['source_p_kw'] == pytest.approx(half['source_p_kw'], rel=1e-6)
+    assert full['source_p_kw'] < half['source_p_kw'] - 500
+    assert [w for w in od._opendss_warnings if w.startswith("Storage 'Battery 1': Idling at")]
+
+
+def test_the_screening_takes_the_size_asked_for_unscaled(client, quiet):
+    def proposed(scaling):
+        study = {'typ': 'DgInterconnectionOpenDss', 'der_id': 'cell-sg', 'der_type': 'Generator', 'proposed_kw': 1500, 'frequency': 50,
+                 'run_hosting_capacity': False}
+        network = {k: v for k, v in _ring(OPENDSS, _sgen(scaling=scaling)).items() if k != '0'}
+        result = _post(client, quiet, {'0': study, **network})
+        check = next(c for c in result['checks'] if c['id'] == 'reverse_power')
+        return check['value'], check['as_drawn_kw']
+    (whole, drawn), (half, drawn_half) = proposed('1'), proposed('0.5')
+    assert half == pytest.approx(whole, abs=0.01)
+    assert drawn_half - drawn == pytest.approx(2000, rel=0.1)
