@@ -2,7 +2,7 @@
 Reliability of an islanded network by analytical contingency enumeration, from its mgtwin Site.
 
 The network is cut into protection zones by its breakers (each connected set of buses at or above zone_kv, joined
-by branches and by switches that carry no CT, a source transformer's LV terminal with it). Each zone fails at the
+by branches and by switches that carry no CT, a transformer's LV terminal up to its own LV breaker with it). Each zone fails at the
 sum of its elements' rates - its bus section, its transformers (each with its tap), its cables per km - and every
 zone fault is followed through its clearing:
 
@@ -75,12 +75,20 @@ def zones(site, p):
     for w in site['switches']:
         if w['id'].startswith(no_ct):
             join(w['from_bus'], w['to_bus'])
+    # A transformer with a breaker at its LV winding reaches to that breaker: its LV terminal (<transformer>.lv in a
+    # drawn network) is in its HV side's zone. Its zone, with no other breaker, was dropped and it never failed.
+    def terminal(t):
+        return t['lv_bus'].endswith('_LV_T') or t['lv_bus'] == f"{t['id']}.lv"
+    for t in site['transformers']:
+        if terminal(t):
+            join(t['hv_bus'], t['lv_bus'])
     comps = {}
     for b in mv:
         comps.setdefault(find(b), []).append(b)
     out = []
     for buses in comps.values():
-        buses = buses + [t['lv_bus'] for t in site['transformers'] if t['hv_bus'] in set(buses) and t['lv_bus'].endswith('_LV_T')]
+        buses = buses + [t['lv_bus'] for t in site['transformers'] if t['hv_bus'] in set(buses) and terminal(t)
+                         and t['lv_bus'] not in buses]
         bs = set(buses)
         members = sorted(w['id'] for w in site['switches'] if not w['id'].startswith(no_ct)
                          and (w['from_bus'] in bs) != (w['to_bus'] in bs))
@@ -168,7 +176,7 @@ class Network:
         (storage_mwh each). recoverable: after a fleet trip, the forming units hold that share of their MVA and
         nothing bridges (the shed is power-limited). storage=False: the storage is already spent (the later part
         of an event). The auxiliaries are shed first when the interruption is
-        no longer than aux_shed_max_h; transfer groups move a dead member's load to a live one.
+        no longer than aux_shed_max_h, and beyond it bear what is more than the IT load; transfer groups move a dead member's load to a live one.
         For the Monte Carlo: load_scale on the IT loads (the hour's load against the drawing's), storage_avail (MWh
         each forming unit has at that moment, in place of storage_mwh each) and used (filled with what each gave).
         """
@@ -241,7 +249,8 @@ class Network:
             if gap <= bridge + 1e-9 and gap * hours <= energy + 1e-9:
                 self._give(i, gap * hours, storage_avail, used)
                 continue
-            a = min(gap, demand_aux) if shed_aux else 0.0
+            # (a long shortfall was all charged to IT, on networks with none too)
+            a = min(gap, demand_aux) if shed_aux else max(0.0, gap - demand_it)
             g = gap - a
             self._give(i, min(energy, min(g, bridge) * hours), storage_avail, used)
             out['aux_mw'] += a
@@ -339,12 +348,15 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
         i_after = i_first if not normally_open else _with_ties(net, opened, z['buses'], normally_open)
         after = net.balance(i_after, max(h_rep - h_rest, 0.0), storage=False)
         cold = loss(opened, z['buses'], p['t_cold_h'])
+        # the repair's rest after a cold restart: its hours fall inside the repair (they were added to it)
+        after_cold = net.balance(i_after, max(h_rep - p['t_cold_h'], 0.0), storage=False)
         t_first, t_after = (1, i_first, h_rest, 0.0, {}), (1, i_after, -h_rest, h_rep, nostore)
         t_cold = (1, i_first, p['t_cold_h'], 0.0, {})
+        t_after_cold = (1, i_after, -p['t_cold_h'], h_rep, nostore)
         events.append({**ref, 'also': [], 'class': 'zone', 'zone': z['id'], 'detail': z['kind'], 'freq': lam,
                        'it_mw': first['it_mw'], 'aux_mw': first['aux_mw'], 'it_hot': first['it_mwh'] + after['it_mwh'],
-                       'it_cold': cold['it_mwh'] + after['it_mwh'], 'aux': first['aux_mwh'] + after['aux_mwh'],
-                       **({'recipe': _recipe([[t_first], [t_after]], [[t_cold], [t_after]])} if recipes else {})})
+                       'it_cold': cold['it_mwh'] + after_cold['it_mwh'], 'aux': first['aux_mwh'] + after['aux_mwh'],
+                       **({'recipe': _recipe([[t_first], [t_after]], [[t_cold], [t_after_cold]])} if recipes else {})})
         if p['include_second_order']:
             outage.append((z, lam, h_rep, opened, i_after))
             # close: the tie fails to close - what was cut off stays out to the repair, not just to the restoration
@@ -1077,6 +1089,16 @@ def compare(designs, params=None, sweep=None, crf=0.08):
     return out
 
 
+def unprotected_zones(site, p):
+    """Notes on the transformers and lines no drawn breaker can clear: their faults are in no event."""
+    held = {b for z in zones(site, p) for b in z['buses']}
+    kv = {b['id']: b['v_nom_kv'] for b in site['buses']}
+    out = [e['id'] for e, bus in [(t, t['hv_bus']) for t in site['transformers']] +
+           [(br, br['from_bus']) for br in site['branches']]
+           if kv.get(bus, 0.0) >= p['zone_kv'] and bus not in held and not bus.endswith('_STUB')]
+    return [f"No breaker is drawn that clears a fault on {', '.join(sorted(out))}: not counted."] if out else []
+
+
 def _design_notes(site, p):
     """What a design's inputs say that its drawing does not bear out: IT loads or dual-cord pairs it does not have."""
     have = {l['id'] for l in site['loads']}
@@ -1152,6 +1174,7 @@ def study(payload, params=None, template=None, state_id=None, designs=None, swee
         e['cells'] = sorted({cell_of[x] for x in e['buses'] + e['breakers'] + e['also'] if cell_of.get(x)})
         e['also_cells'] = sorted({cell_of[x] for x in e['also'] if cell_of.get(x)})
     result['state'] = state
+    result['warnings'] = unprotected_zones(site, dict(DEFAULTS, **drawn, **params))
     if designs or (sweep and sweep.get('param')):
         user = {k: v for k, v in params.items() if k not in ('cable_km', 'grid_buses', 'element_data')}
         entries = [{'name': title, 'site': site, 'state': state, 'capex_meur': capex_meur, 'params': drawn}]

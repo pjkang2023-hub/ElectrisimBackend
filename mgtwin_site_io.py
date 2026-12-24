@@ -242,7 +242,7 @@ def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
             'branches': [], 'transformers': [], 'switches': [], 'relays': [], 'converters': [], 'machines': [],
             'loads': [], 'grounding': [], 'islands': []}
     lines = {}
-    trafo_switches = []
+    trafo_switches, line_switches = [], []
     for v in cells.values():
         if _kind(v) != 'Line':
             continue
@@ -275,10 +275,10 @@ def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
                 trafo_switches.append(v)
                 continue
             if str(v.get('et')) in ('l', 'line'):
-                br = lines.get(v['element'])
-                t = (br['to_bus'] if br['from_bus'] == f else br['from_bus']) if br else None
-            else:
-                t = bus_id.get(v['element'])
+                # a line's breaker: placed after the loop, between the bus and a node at that end of the line
+                line_switches.append(v)
+                continue
+            t = bus_id.get(v['element'])
             if f and t:
                 site['switches'].append({'id': str(v.get('userFriendlyName') or v.get('name')), 'from_bus': f, 'to_bus': t,
                                          'normally_closed': str(v.get('closed', 'true')).lower() == 'true'})
@@ -324,6 +324,23 @@ def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
         site['buses'].append({'id': node, 'v_nom_kv': kv[f]})
         tr[f'{side}_bus'] = node
         site['switches'].append({'id': str(v.get('userFriendlyName') or v.get('name')), 'from_bus': f, 'to_bus': node,
+                                 'normally_closed': str(v.get('closed', 'true')).lower() == 'true'})
+    # A line's breaker, the same way, at the end it switches (<line>.from / .to). It was placed between the line's two
+    # buses, beside the line: open, the line still joined them, and every feeder was one protection zone.
+    ends = {n: (br['from_bus'], br['to_bus']) for n, br in lines.items()}
+    placed = {}
+    for v in line_switches:
+        f, br = bus_id.get(v['bus']), lines.get(v.get('element'))
+        end = None if br is None else 'from' if ends[v['element']][0] == f else 'to' if ends[v['element']][1] == f else None
+        if end is None:
+            continue
+        node = f"{br['id']}.{end}"
+        at = placed.get((v['element'], end), f)     # a second one at the same end: behind the first
+        if (v['element'], end) in placed:
+            node = f"{node}{sum(1 for b in site['buses'] if b['id'].startswith(node)) + 1}"
+        site['buses'].append({'id': node, 'v_nom_kv': kv[f]})
+        br[f'{end}_bus'] = placed[(v['element'], end)] = node
+        site['switches'].append({'id': str(v.get('userFriendlyName') or v.get('name')), 'from_bus': at, 'to_bus': node,
                                  'normally_closed': str(v.get('closed', 'true')).lower() == 'true'})
     # in id order: a diagram's cells come in whatever order its keys were written
     for key in ('buses', 'branches', 'transformers', 'switches', 'converters', 'machines', 'loads', 'grounding'):
