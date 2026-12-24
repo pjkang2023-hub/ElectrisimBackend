@@ -305,6 +305,44 @@ def _warn_no_bus(warnings: List[str], el: Dict[str, Any], typ: str) -> None:
                         "not connected to a bus, so the study runs without it.")
 
 
+# AC elements of the load flow this study has no model for, by their type's start.
+_NOT_MODELLED = ("Impedance", "Asymmetric Load", "Asymmetric Static Generator", "SVC", "TCSC", "SSC")
+
+
+def _parallel(el: Dict[str, Any]) -> int:
+    """How many identical circuits or units a line or transformer row stands for (its parallel, 1 when it has none)."""
+    return max(int(_sf(el.get("parallel"), 1.0)), 1)
+
+
+def _shunt_draw(el: Dict[str, Any], typ: str, vn_bus: float) -> Tuple[float, float, float]:
+    """
+    What a shunt reactor or capacitor row draws in Electrisim's load flow at
+    its rated voltage: (MW, Mvar, kV), Mvar > 0 absorbed. A reactor's q_mvar is
+    signed (one below zero is capacitive), a capacitor always supplies its
+    q_mvar; each times its steps in service, or by its step table's row.
+    """
+    import pandapower_electrisim as pe
+    p, q = _sf(el.get("p_mw")), _sf(el.get("q_mvar"))
+    vn = _sf(el.get("vn_kv"), 0.0)
+    vn = vn if vn > 0 else vn_bus
+    if typ.startswith("Capacitor"):
+        order = _sf(el.get("filter_order"), 0.0)
+        if order > 1:
+            hf = pe.harmonic_filter(q, vn, order, str(el.get("filter_type") or "high_pass"), _sf(el.get("filter_q"), 0.0))
+            return hf["p_mw"], hf["q_mvar"], vn
+        steps = _sf(el.get("step"), 1.0) or 1.0
+        return abs(q * _sf(el.get("loss_factor"))) * steps, -abs(q) * steps, vn
+    step = _sf(el.get("step"), 1.0)
+    rows = pe._electrisim_parse_shunt_characteristic_table_json(el.get("shunt_characteristic_table_json"))
+    if rows and _sb(el.get("step_dependency_table"), False):
+        # The table's row for its step is its whole draw; a step the table does not hold draws nothing.
+        p, q = pe._electrisim_shunt_nominals_for_step(rows, step, 0.0, 0.0)
+        return p, q, vn
+    bands = pe._electrisim_parse_line_flow_step_table_json(el.get("line_flow_step_table_json"))
+    steps = pe._electrisim_shunt_step_to_pp(step, pe._electrisim_shunt_uses_zero_based(step, rows, bands))
+    return p * steps, q * steps, vn
+
+
 def _stub_lone_sources(ss, next_bus: int, sn_base: float, freq: float, warnings: List[str]) -> int:
     """
     An unloaded stub line, to a bus results never list, on each bus holding a machine or a grid-forming PCS that has no
@@ -373,7 +411,8 @@ def _main_island(ss, buses: set) -> set:
 
 def _dead_at_start(ss) -> set:
     """The buses of the islands no Slack or PV (a source's static generator) reaches."""
-    sources = set(ss.Slack.bus.v) | set(ss.PV.bus.v)
+    # An extended ward's source gives no real power: like the load flow, it energises nothing by itself.
+    sources = set(ss.Slack.bus.v) | {b for i, b in zip(ss.PV.idx.v, ss.PV.bus.v) if not str(i).startswith("PV_XW_")}
     dead = set()
     for part in _islands(ss):
         if not part & sources:
@@ -1178,6 +1217,8 @@ def build_system(
         x_ohm = _sf(el.get("x_ohm_per_km")) * length
         c_nf = _sf(el.get("c_nf_per_km")) * length
         g_us = _sf(el.get("g_us_per_km")) * length
+        n_par = _parallel(el)
+        r_ohm, x_ohm, c_nf, g_us = r_ohm / n_par, x_ohm / n_par, c_nf * n_par, g_us * n_par
         r_pu = r_ohm / zb if zb else 0.0
         x_pu = x_ohm / zb if zb else 0.01
         # B (S) = 2*pi*f*C; C in F = c_nf * 1e-9; b_pu = B * Zb
@@ -1232,7 +1273,7 @@ def build_system(
         z_t = vk / 100.0
         r_t = vkr / 100.0
         x_t = math.sqrt(max(z_t ** 2 - r_t ** 2, 0.0)) if z_t >= r_t else z_t
-        scale = sn_base / sn_t
+        scale = sn_base / sn_t / _parallel(el)
         r_pu = r_t * scale
         x_pu = x_t * scale if x_t > 0 else 0.06 * scale
         vn1 = _sf(el.get("vn_hv_kv"), bus_vn.get(bus1, 110.0))
@@ -1552,33 +1593,70 @@ def build_system(
             "modelled as a static load, as the other loads are."
         )
 
-    # --- Shunts / capacitors ---
+    # --- Shunts / capacitors: the load flow's constant admittance (ANDES: b > 0 capacitive) ---
     sh_i = 0
+
+    def _add_shunt(el: Dict[str, Any], bus: Any, p_mw: float, q_mvar: float, vn: float) -> None:
+        nonlocal sh_i
+        sh_i += 1
+        ss.add("Shunt", idx=f"Sh_{sh_i}", name=str(el.get("userFriendlyName") or el.get("name") or f"Sh_{sh_i}"),
+               bus=bus, g=p_mw / sn_base, b=-q_mvar / sn_base, Sn=sn_base, Vn=vn, fn=freq,
+               u=1 if _sb(el.get("in_service"), True) else 0)
+
     for _, el, typ in _iter_elements(in_data):
-        is_shunt = typ.startswith("Shunt") or typ.startswith("Capacitor") or "Shunt Reactor" in typ
-        if not is_shunt:
+        if not (typ.startswith("Shunt") or typ.startswith("Capacitor")):
             continue
         bus = bus_map.get(el.get("bus"))
         if bus is None:
             _warn_no_bus(warnings, el, typ)
             continue
-        sh_i += 1
-        q_mvar = _sf(el.get("q_mvar"))
-        # ANDES Shunt: g, b in pu (positive b = capacitive)
-        b_pu = q_mvar / sn_base
-        if "Reactor" in typ:
-            b_pu = -abs(b_pu)
-        u = 1 if _sb(el.get("in_service"), True) else 0
-        ss.add(
-            "Shunt",
-            idx=f"Sh_{sh_i}",
-            name=str(el.get("userFriendlyName") or el.get("name") or f"Sh_{sh_i}"),
-            bus=bus,
-            g=0.0,
-            b=b_pu,
-            Vn=bus_vn.get(bus, 110.0),
-            u=u,
-        )
+        _add_shunt(el, bus, *_shunt_draw(el, typ, bus_vn.get(bus, 110.0)))
+        if _sb(el.get("in_service"), True) and any(_sb(el.get(k), False) for k in ("discrete_shunt_control", "line_flow_step_control")):
+            warnings.append(f"Shunt '{el.get('userFriendlyName') or el.get('name')}' stays at its drawn step: this study "
+                            "does not run its step control.")
+
+    # --- Wards and extended wards: a constant power and a constant impedance; an extended one's voltage source
+    # too, behind its impedance, giving no real power - in the run it holds its voltage ---
+    xward_count = 0
+    for _, el, typ in _iter_elements(in_data):
+        extended = typ.startswith("Extended Ward")
+        if not (extended or typ.startswith("Ward")):
+            continue
+        bus = bus_map.get(el.get("bus"))
+        if bus is None:
+            _warn_no_bus(warnings, el, typ)
+        if bus is None or not _sb(el.get("in_service"), True):
+            continue
+        name = str(el.get("userFriendlyName") or el.get("name"))
+        vn = bus_vn.get(bus, 110.0)
+        ps, qs, pz, qz = (_sf(el.get(k)) for k in ("ps_mw", "qs_mvar", "pz_mw", "qz_mvar"))
+        if ps or qs:
+            pq_i += 1
+            ss.add("PQ", idx=f"PQ_{pq_i}", name=name, bus=bus, Vn=vn, p0=ps / sn_base, q0=qs / sn_base)
+        if pz or qz:
+            _add_shunt(el, bus, pz, qz, vn)
+        if not extended:
+            continue
+        xward_count += 1
+        inner = bus_counter
+        bus_counter += 1
+        # Kept out of bus_name_by_idx, so results never list it.
+        ss.add("Bus", idx=inner, name=f"{name} internal bus", Vn=vn, u=1, v0=1.0, a0=0.0)
+        bus_vn[inner] = vn
+        zb = _z_base_ohm(vn, sn_base)
+        r_pu, x_pu = _sf(el.get("r_ohm")) / zb, _sf(el.get("x_ohm")) / zb
+        ss.add("Line", idx=f"XWard_{xward_count}", name=f"{name} impedance", bus1=bus, bus2=inner, r=r_pu,
+               x=x_pu if r_pu or x_pu else BUS_TIE_X_PU, b=0.0, g=0.0, Vn1=vn, Vn2=vn, Sn=sn_base, fn=freq, u=1)
+        vm = _sf(el.get("vm_pu"), 1.0)
+        ss.add("PV", idx=f"PV_XW_{xward_count}", name=f"{name} source", bus=inner, Vn=vn, Sn=sn_base, p0=0.0,
+               q0=0.0, v0=vm if vm > 0 else 1.0)
+
+    # --- What the study has no model for: said, not dropped in silence ---
+    left_out = [f"{typ.rstrip('0123456789')} '{el.get('userFriendlyName') or el.get('name')}'"
+                for _, el, typ in _iter_elements(in_data)
+                if typ.startswith(_NOT_MODELLED) and _sb(el.get("in_service"), True)]
+    if left_out:
+        warnings.append("Not modelled in this study, which runs without: " + ", ".join(left_out) + ".")
 
     # --- External grids → Slack (no SynGen) ---
     slack_count = 0
