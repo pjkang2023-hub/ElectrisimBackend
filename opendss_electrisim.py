@@ -308,6 +308,11 @@ def _opendss_electrisim_load_flow(in_data, frequency, return_net=False, grid_beh
                                    ('type', 'wye'), ('q_mvar', 0)):
                 if elem.get(field) in (None, ''):
                     elem[field] = default
+        if isinstance(elem, dict) and str(elem.get('typ', '')).startswith('Asymmetric'):
+            for field, default in (('sn_mva', 0), ('scaling', 1), ('type', 'wye'),
+                                   *((f'{q}_{ph}_{u}', 0) for q, u in (('p', 'mw'), ('q', 'mvar')) for ph in 'abc')):
+                if elem.get(field) in (None, ''):
+                    elem[field] = default
         if isinstance(elem, dict) and str(elem.get('typ', '')).startswith('Capacitor'):
             if elem.get('loss_factor') in (None, ''):
                 elem['loss_factor'] = 0
@@ -900,6 +905,8 @@ def _opendss_warn(message):
 
 # Per-shunt metadata (step table, discrete voltage control) filled while creating reactors.
 _opendss_shunt_meta = {}
+# (class, element) -> {phase: OpenDSS name} of the asymmetric loads and generators of the circuit last built.
+_opendss_phase_parts = {}
 
 
 def _opendss_is_true(val):
@@ -2024,8 +2031,9 @@ def create_other_elements(in_data, dss, BusbarsDictVoltage, BusbarsDictConnectio
     keeps it wye, its zero-sequence path to ground.
     converter_stand_ins: from _opendss_converter_stand_ins, each converter's AC side.
     """
-    global _opendss_shunt_meta
+    global _opendss_shunt_meta, _opendss_phase_parts
     _opendss_shunt_meta = {}
+    _opendss_phase_parts = {}
     if opendss_commands is None:
         opendss_commands = []
     
@@ -2186,8 +2194,10 @@ def create_other_elements(in_data, dss, BusbarsDictVoltage, BusbarsDictConnectio
                 create_load_element(dss, element_data, element_name, element_id, BusbarsDictVoltage, BusbarsDictConnectionToName, LoadsDict, LoadsDictId, created_elements, execute_dss_command)
             elif element_type.startswith("Static Generator") or element_type.startswith("Wind Turbine"):
                 create_static_generator_element(dss, element_data, element_name, element_id, BusbarsDictVoltage, BusbarsDictConnectionToName, GeneratorsDict, GeneratorsDictId, created_elements, execute_dss_command)
+            elif element_type.startswith("Asymmetric Load"):
+                create_asymmetric_element(dss, 'Load', element_data, element_name, element_id, BusbarsDictVoltage, BusbarsDictConnectionToName, LoadsDict, LoadsDictId, created_elements, execute_dss_command)
             elif element_type.startswith("Asymmetric Static Generator"):
-                create_static_generator_element(dss, element_data, element_name, element_id, BusbarsDictVoltage, BusbarsDictConnectionToName, GeneratorsDict, GeneratorsDictId, created_elements, execute_dss_command)
+                create_asymmetric_element(dss, 'Generator', element_data, element_name, element_id, BusbarsDictVoltage, BusbarsDictConnectionToName, GeneratorsDict, GeneratorsDictId, created_elements, execute_dss_command)
             elif element_type.startswith("Generator 1ph"):
                 create_generator_1ph_element(dss, element_data, element_name, element_id, BusbarsDictVoltage, BusbarsDictConnectionToName, GeneratorsDict, GeneratorsDictId, created_elements, execute_dss_command)
             elif element_type.startswith("Generator"):
@@ -2253,6 +2263,8 @@ def create_other_elements(in_data, dss, BusbarsDictVoltage, BusbarsDictConnectio
         except Exception as e:
             print(f"[OpenDSS] Converter stand-in {stand_in.get('name')} failed: {e}")
 
+    _opendss_warn_left_out(in_data, created_elements)
+
     # After all elements: set voltage bases and run calcv so OpenDSS assigns correct base kV
     # to every bus (including those with PVSystems/Loads). Running calcv before power
     # injection elements can leave the first solve at zero power until the circuit is rebuilt.
@@ -2294,6 +2306,101 @@ def _storage_idle_note(req, p_mw):
     return (f'Idling at {p_mw:.3f} MW instead of requested {"charging" if req_p > 0 else "discharging"} {abs(req_p):g} MW. '
             f'OpenDSS blocks charge at 100% SOC and discharge at reserve; '
             f'idling load is {float(req.get("pct_idling_kw") or 1):g}% of kWRated.')
+
+
+_OPENDSS_INJECTION_TYP_PREFIXES = ('Load', 'Motor', 'Static Generator', 'Wind Turbine', 'Asymmetric Load',
+                                   'Asymmetric Static Generator', 'Generator', 'Storage', 'PVSystem')
+_OPENDSS_NO_MODEL_TYP_PREFIXES = ('Ward', 'Extended Ward', 'SVC', 'TCSC', 'SSC')
+
+
+def _opendss_warn_left_out(in_data, created_elements):
+    """Name what is drawn in service and connected but is not in the circuit: elements OpenDSS has no model for here, and
+    loads, generators and storages that could not be created."""
+    no_model, failed = {}, {}
+    dc_buses = {e.get('name') for e in in_data.values()
+                if isinstance(e, dict) and str(e.get('typ', '')).startswith('DC Bus')}
+    for elem in in_data.values():
+        if not isinstance(elem, dict) or str(elem.get('in_service', True)).strip().lower() in ('false', 'no', '0'):
+            continue
+        typ = str(elem.get('typ', ''))
+        if 'Parameters' in typ or 'Controller' in typ or _opendss_is_dc_typ(typ):
+            continue
+        kind = typ.rstrip('0123456789').strip()
+        label = str(elem.get('userFriendlyName') or elem.get('name', ''))
+        if typ.startswith(_OPENDSS_NO_MODEL_TYP_PREFIXES):
+            no_model.setdefault(kind, []).append(label)
+        elif (typ.startswith(_OPENDSS_INJECTION_TYP_PREFIXES) and elem.get('bus') not in dc_buses
+              and _sanitize_opendss_name(elem.get('name', '')) not in created_elements):
+            failed.setdefault(kind, []).append(label)
+    for rows, why in ((no_model, 'OpenDSS has no model for it here'), (failed, 'it could not be connected or its data read')):
+        for kind, labels in rows.items():
+            shown = ', '.join(labels[:10]) + (f' and {len(labels) - 10} more' if len(labels) > 10 else '')
+            _opendss_warn(f"Left out of this OpenDSS result, {why}: {kind} {shown}.")
+
+
+def _asymmetric_phase_powers(element_data):
+    """{phase: (kW, kvar)} of an asymmetric load or generator, scaled as in the load flow."""
+    scaling = _element_scaling(element_data) * 1000.0
+    return {ph: (_opendss_float(element_data.get(f'p_{ph}_mw')) * scaling,
+                 _opendss_float(element_data.get(f'q_{ph}_mvar')) * scaling) for ph in 'abc'}
+
+
+def create_asymmetric_element(dss, dss_class, element_data, element_name, element_id, BusbarsDictVoltage, BusbarsDictConnectionToName,
+                              names, ids, created_elements, execute_dss_command=None):
+    """
+    An asymmetric load or static generator: a single-phase Load or Generator per phase, phase to ground, or connected delta
+    a-b, b-c and c-a, as pandapower's unbalanced load flow takes them. The first phase with a power has the element's own name;
+    a phase without any is not created (OpenDSS would divide by its zero rating).
+    """
+    if element_name in created_elements or not element_data.get('bus'):
+        return
+    bus_name = BusbarsDictConnectionToName.get(element_data['bus']) or _sanitize_opendss_name(element_data['bus'])
+    bus_voltage = BusbarsDictVoltage.get(bus_name)
+    if bus_voltage is None:
+        return
+    conn = 'delta' if str(element_data.get('type') or '').strip().lower() == 'delta' else 'wye'
+    kv = _resolve_1ph_kv(bus_voltage, conn)
+    powers = _asymmetric_phase_powers(element_data)
+    drawn = [ph for ph in 'abc' if any(powers[ph])]
+    if dss_class == 'Load':
+        # Its data window has no spectrum to choose: linear, as a new load's default.
+        spectrum = _resolve_named_spectrum_for_element(
+            dss, element_data, 'none', f'load_{element_name}', execute_dss_command)
+        more = f'spectrum={spectrum} %SeriesRL=100'
+    else:
+        spectrum = _resolve_named_spectrum_for_element(
+            dss, element_data, 'defaultgen', f'harm_sgen_{element_name}', execute_dss_command)
+        more = f'Model=1 Vminpu=0.5 Vmaxpu=2.0 spectrum={spectrum}'
+    in_service = str(element_data.get('in_service', True)).strip().lower() not in ('false', 'no', '0', 'none')
+    parts = {}
+    for ph in drawn or ['a']:
+        name = f'{element_name}_ph_{ph}' if parts else element_name
+        p_kw, q_kvar = powers[ph]
+        terminal = _format_opendss_bus_terminal(bus_name, 'abc'.index(ph) + 1, conn)
+        execute_dss_command(f'New {dss_class}.{name} phases=1 Bus1={terminal} kV={kv} kW={p_kw} kvar={q_kvar} conn={conn} {more}')
+        if not in_service or not drawn:
+            execute_dss_command(f'{dss_class}.{name}.enabled=no')
+        parts[ph] = name
+    _opendss_phase_parts[(dss_class, element_name)] = parts
+    names[element_name] = element_name
+    ids[element_name] = element_id
+    created_elements.add(element_name)
+
+
+def _opendss_phase_pq_mw(dss_mod, dss_class, element_name):
+    """{phase: (P, Q)} in MW and Mvar an asymmetric element takes from its bus, or None for any other element."""
+    parts = _opendss_phase_parts.get((dss_class, element_name))
+    if parts is None:
+        return None
+    out = dict.fromkeys('abc', (0.0, 0.0))
+    for ph, name in parts.items():
+        dss_mod.Circuit.SetActiveElement(f'{dss_class}.{name}')
+        if dss_mod.CktElement.Enabled():
+            powers = dss_mod.CktElement.Powers()     # every conductor's: both ends of a delta phase, the grounded neutral's 0
+            p, q = sum(powers[0::2]) / 1000.0, sum(powers[1::2]) / 1000.0
+            out[ph] = (p if math.isfinite(p) else 0.0, q if math.isfinite(q) else 0.0)
+    dss_mod.Circuit.SetActiveElement(f'{dss_class}.{next(iter(parts.values()))}')
+    return out
 
 
 def create_load_1ph_element(dss, element_data, element_name, element_id, BusbarsDictVoltage, BusbarsDictConnectionToName, LoadsDict, LoadsDictId, created_elements, execute_dss_command=None):
@@ -3224,15 +3331,8 @@ def create_static_generator_element(dss, element_data, element_name, element_id,
             raise ValueError(error_msg)
         
         if bus_voltage is not None:
-            # Handle both regular and asymmetric static generators
-            if 'p_a_mw' in element_data and 'p_b_mw' in element_data and 'p_c_mw' in element_data:
-                # This is an asymmetric static generator - use phase A values as main values
-                p_mw_raw = element_data.get('p_a_mw')
-                q_mvar_raw = element_data.get('q_a_mvar')
-            else:
-                # Regular static generator
-                p_mw_raw = element_data.get('p_mw')
-                q_mvar_raw = element_data.get('q_mvar')
+            p_mw_raw = element_data.get('p_mw')
+            q_mvar_raw = element_data.get('q_mvar')
 
             # Convert to float
             scaling = _element_scaling(element_data)
@@ -6316,6 +6416,9 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
             else:
                 # Load is disabled - report zero values
                 p_mw = q_mvar = 0.0
+            phase_pq = _opendss_phase_pq_mw(dss, 'Load', key)
+            if phase_pq:
+                p_mw, q_mvar = (sum(pq[i] for pq in phase_pq.values()) for i in (0, 1))
 
             p_set_mw = None
             vm_pu = None
@@ -6324,13 +6427,15 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                 for elem in in_data.values():
                     if not isinstance(elem, dict):
                         continue
-                    if not elem.get('typ', '').startswith('Load'):
+                    if not elem.get('typ', '').startswith(('Load', 'Asymmetric Load')):
                         continue
                     if _sanitize_opendss_name(elem.get('name', '')) != key:
                         continue
                     # The diagram's label, not the canvas cell name.
                     load_label = elem.get('userFriendlyName') or key
-                    if elem.get('p_kw') not in (None, ''):
+                    if phase_pq:
+                        p_set_mw = sum(p for p, _ in _asymmetric_phase_powers(elem).values()) / 1000.0
+                    elif elem.get('p_kw') not in (None, ''):
                         p_set_mw = float(elem.get('p_kw') or 0) / 1000.0
                     else:
                         p_set_mw = float(elem.get('p_mw', 0) or 0) * _element_scaling(elem)
@@ -6369,6 +6474,9 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                 name=frontend_name, id=frontend_id, p_mw=p_mw, q_mvar=q_mvar,
                 p_set_mw=p_set_mw, vm_pu=vm_pu,
             )
+            for ph, (p, q) in (phase_pq or {}).items():
+                setattr(load, f'p_{ph}_mw', p)
+                setattr(load, f'q_{ph}_mvar', q)
             loadsList.append(load)
                             
         except Exception as e:
@@ -6403,6 +6511,9 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                     p_mw_raw, q_mvar_raw = _opendss_ckt_pq_mw(powers, 0)
                     p_raw = p_mw_raw * 1000.0
                     q_raw = q_mvar_raw * 1000.0
+                phase_pq = _opendss_phase_pq_mw(dss, 'Generator', key)
+                if phase_pq:
+                    p_raw, q_raw = (sum(pq[i] for pq in phase_pq.values()) * 1000.0 for i in (0, 1))
                 # Generator reports power flowing OUT as NEGATIVE (generation into grid)
                 # Negate to show positive generation in results
                 p_mw = -(p_raw / 1000.0) if not math.isnan(p_raw) else 0.0
