@@ -1416,6 +1416,11 @@ def shortcircuit_ansi(net, in_data, in_data_full=None) -> str:
             f"{CONVERTER_DEFAULT_K:g} x its rated current, or its own k, as in the IEC study. Set max_ik_ka "
             "from the inverter's data sheet for its real limit: " + ", ".join(defaulted[:20])
             + (" and more." if len(defaulted) > 20 else "."))
+    if fault == "1ph":
+        from pandapower_electrisim import _electrisim_line_z0_placeholder_message
+        placeholder = _electrisim_line_z0_placeholder_message(net)
+        if placeholder:
+            warnings.append(placeholder)
     disclaimer = (
         "ANSI/IEEE C37 is in beta. Engineering implementation for North American "
         "studies — verify against utility requirements before using for equipment "
