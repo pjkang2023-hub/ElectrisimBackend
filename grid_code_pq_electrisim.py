@@ -1034,10 +1034,12 @@ def _pq_run_pf(net_pf, verbose_iwamoto=False, rc2=False, rc3=False, rcs=False, f
 #: that may take per trial.
 _PQ_PCC_V_TOL = 5e-4
 _PQ_PCC_V_ITER = 6
-#: Where the grid voltage starts when the usual start has no load flow, and how
-#: many more load flows the search for the level may then take.
+#: Where the grid voltage starts when the usual start has no load flow, how many
+#: more load flows the search for the level may then take, and how far off the
+#: level its nearest voltage may be (a tap changer's step can keep it off).
 _PQ_PCC_V_STARTS = (1.05, 1.1, 1.2)
 _PQ_PCC_V_SEARCH = 24
+_PQ_PCC_V_ACCEPT = 5e-3
 
 
 def _pq_at_pcc_voltage(ctx, run, net_of, direction=None):
@@ -1048,9 +1050,10 @@ def _pq_at_pcc_voltage(ctx, run, net_of, direction=None):
     PCC elsewhere (a plant behind its own cable or transformer) sat off the
     level by the drop between the two, while results were labelled with the
     level. Correct the grid setpoint by the PCC's error until it is within
-    _PQ_PCC_V_TOL. Each correction re-runs the trial from its base network;
-    the setpoint that worked at this level, for this direction of plant Q
-    (which moves the PCC voltage the most), starts the next trial.
+    _PQ_PCC_V_TOL; where that does not close in on it, search for it
+    (_pq_search_pcc_voltage). Each correction re-runs the trial from its base
+    network; the setpoint that worked at this level, for this direction of
+    plant Q (which moves the PCC voltage the most), starts the next trial.
     """
     target = float(ctx['v_applied'])
     if ctx['pcc_bus_idx'] == ctx['ext_grid_bus_idx']:
@@ -1058,29 +1061,37 @@ def _pq_at_pcc_voltage(ctx, run, net_of, direction=None):
     known = ctx.setdefault('v_grid_by_level', {})
     key = (target, direction)
     v_grid = known.get(key, known.get((target, None), target))
-    result = None
-    solved = []
+    solved, failed, last = [], [], None
     for _ in range(_PQ_PCC_V_ITER):
         result = run(v_grid)
         net = net_of(result) if result is not None else None
         if net is None:
-            return _pq_search_pcc_voltage(ctx, run, net_of, target, v_grid, solved, result, known, key)
-        solved.append((v_grid, float(net.res_bus.at[ctx['pcc_bus_idx'], 'vm_pu'])))
-        error = target - float(net.res_bus.at[ctx['pcc_bus_idx'], 'vm_pu'])
+            failed.append((v_grid, result))
+            break
+        solved.append((v_grid, float(net.res_bus.at[ctx['pcc_bus_idx'], 'vm_pu']), result))
+        error = target - solved[-1][1]
         if abs(error) <= _PQ_PCC_V_TOL:
             known[key] = v_grid
             return result
+        if last is not None and abs(error) > 0.5 * last:
+            break                    # a weak link: the PCC moves by more than the grid does, and the correction overshoots
+        last = abs(error)
         v_grid += error
-    return result
+    return _pq_search_pcc_voltage(ctx, run, net_of, target, solved, failed, known, key)
 
 
-def _pq_search_pcc_voltage(ctx, run, net_of, target, v_failed, solved, failure, known, key):
+def _pq_search_pcc_voltage(ctx, run, net_of, target, solved, failed, known, key):
     """
-    The PCC at the voltage level when a load flow on the way to it has no solution. A plant drawing Q far from the
-    grid pulls its own voltage down: with the grid at 0.90 pu there was no load flow, and the point was given up as
-    a divergence, while the grid at 1.02 pu holds that PCC at 0.92. From a grid voltage that solves, step to the
-    level by the slope of the last two, halfway back to the solved side after each failure. `failure`, the trial with
-    no load flow, comes back when none solves or the level lies past the last voltage that does.
+    The PCC at the voltage level when correcting the grid voltage by its error does not lead there: a load flow on the
+    way has no solution, or the corrections do not settle. A plant drawing Q far from the grid pulls its own voltage
+    down: with the grid at 0.90 pu there was no load flow, and the point was given up as a divergence, while the grid at
+    1.02 pu holds that PCC at 0.92. And where the PCC moves by two to four times the grid's change, six corrections
+    ended up to 0.33 pu off the level, reported as at it.
+
+    solved: (grid voltage, PCC voltage, result) so far; failed: (grid voltage, result) with no load flow. Between two
+    solved voltages on either side of the level, close in on it; without them, step to it by the slope of the last two,
+    halfway back to the solved side after each failure. The trial comes back as not converged when none solves, or none
+    comes within _PQ_PCC_V_ACCEPT of the level.
     """
     tries = 0
 
@@ -1089,47 +1100,57 @@ def _pq_search_pcc_voltage(ctx, run, net_of, target, v_failed, solved, failure, 
         tries += 1
         result = run(v)
         net = net_of(result) if result is not None else None
-        return result, None if net is None else float(net.res_bus.at[ctx['pcc_bus_idx'], 'vm_pu'])
+        if net is None:
+            failed.append((v, result))
+            return False
+        solved.append((v, float(net.res_bus.at[ctx['pcc_bus_idx'], 'vm_pu']), result))
+        return True
 
-    failed = [v_failed]
+    def nearest():
+        return min(solved, key=lambda s: abs(target - s[1]))
+
     if not solved:
         for v in _PQ_PCC_V_STARTS:
-            if v <= v_failed + 1e-9:
-                continue
-            result, v_pcc = solve(v)
-            if v_pcc is None:
-                failed.append(v)
-                continue
-            solved.append((v, v_pcc))
-            if abs(target - v_pcc) <= _PQ_PCC_V_TOL:
-                known[key] = v
-                return result
-            break
-    while solved and tries < _PQ_PCC_V_SEARCH:
-        v, v_pcc = min(solved, key=lambda s: abs(target - s[1]))
-        others = [s for s in solved if abs(s[0] - v) > 1e-9]
-        slope = 1.0
-        if others:
-            near = min(others, key=lambda s: abs(s[0] - v))
-            slope = max((near[1] - v_pcc) / (near[0] - v), 1.0)
-        guess = v + max(min((target - v_pcc) / slope, 0.05), -0.05)
-        walls = [f for f in failed if min(v, guess) - 1e-9 <= f <= max(v, guess) + 1e-9]
-        if walls:
-            wall = min(walls, key=lambda f: abs(f - v))
-            guess = 0.5 * (v + wall)
-            if abs(guess - v) < 1e-4:
+            if v > failed[-1][0] + 1e-9 and solve(v):
                 break
-        result, got = solve(guess)
-        if got is None:
-            failed.append(guess)
-            continue
+    while solved and tries < _PQ_PCC_V_SEARCH:
+        v, v_pcc, result = nearest()
+        if abs(target - v_pcc) <= _PQ_PCC_V_TOL:
+            break
+        walls = [f[0] for f in failed]
+        pairs = [(lo, hi) for lo in solved for hi in solved
+                 if lo[1] < target < hi[1] and not any(min(lo[0], hi[0]) < w < max(lo[0], hi[0]) for w in walls)]
+        if pairs:
+            lo, hi = min(pairs, key=lambda q: abs(q[1][0] - q[0][0]))
+            if abs(hi[0] - lo[0]) < 1e-5:
+                break                # the PCC's voltage jumps across the level there: a tap changer's step
+            share = (target - lo[1]) / (hi[1] - lo[1])
+            guess = lo[0] + min(max(share, 0.1), 0.9) * (hi[0] - lo[0])
+        else:
+            others = [s for s in solved if abs(s[0] - v) > 1e-9]
+            slope = 1.0
+            if others:
+                near = min(others, key=lambda s: abs(s[0] - v))
+                slope = max((near[1] - v_pcc) / (near[0] - v), 1.0)
+            guess = v + max(min((target - v_pcc) / slope, 0.05), -0.05)
+            between = [w for w in walls if min(v, guess) - 1e-9 <= w <= max(v, guess) + 1e-9]
+            if between:
+                guess = 0.5 * (v + min(between, key=lambda w: abs(w - v)))
+                if abs(guess - v) < 1e-4:
+                    break
         if any(abs(guess - s[0]) < 1e-9 for s in solved):
             break
-        solved.append((guess, got))
-        if abs(target - got) <= _PQ_PCC_V_TOL:
-            known[key] = guess
+        solve(guess)
+    if solved:
+        v, v_pcc, result = nearest()
+        if abs(target - v_pcc) <= _PQ_PCC_V_ACCEPT:
+            known[key] = v
             return result
-    return failure
+        if not isinstance(result, dict):
+            return None
+        return {**result, 'converged': False, 'net': None, 'q_pcc': None, 'p_pcc': None,
+                'limit_reason': failed[-1][1].get('limit_reason') if failed and failed[-1][1] else 'pcc_voltage'}
+    return failed[-1][1]
 
 
 def _pq_settle_and_freeze_taps(base_net, ctx, p_val, tap_bound):
