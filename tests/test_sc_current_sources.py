@@ -114,7 +114,7 @@ def test_the_type_decides_whatever_the_flag(kind, flag, expected):
 
 @pytest.mark.parametrize('flag', ['true', 'false'])
 def test_an_async_machine_in_the_study_is_its_impedance_once(client, quiet, flag):
-    """A 20 kV grid (S_SC, R/X 0.1) and a 5 MVA machine, locked-rotor current 5 x rated, R/X 0.1, at its bus: c Vn / (sqrt3 Z)."""
+    """A 20 kV grid (S_SC, R/X 0.125) and a 5 MVA machine, locked-rotor current 5 x rated, R/X 0.1, at its bus: c Vn / (sqrt3 Z)."""
     import json
     from test_iec_neutral_resistor import S_SC, _bus, _grid, _params
     unit = {'typ': 'Static Generator', 'name': 'wtg', 'id': 'wtg', 'bus': 'b', 'p_mw': '4', 'q_mvar': '0', 'sn_mva': '5', 'scaling': '1',
@@ -124,5 +124,5 @@ def test_an_async_machine_in_the_study_is_its_impedance_once(client, quiet, flag
     with quiet():
         out = json.loads(client.post('/', json={str(i): r for i, r in enumerate(rows)}).get_data(as_text=True))
     assert not out.get('error'), out.get('message')
-    want = (S_SC + 1.1 * 5 * 5) / (3 ** 0.5 * 20)            # both at R/X 0.1, so their currents add
+    want = (S_SC + 1.1 * 5 * 5) / (3 ** 0.5 * 20)            # nearly the same R/X, so their currents add
     assert float(out['busbars'][0]['ikss_ka']) == pytest.approx(want, rel=2e-3)
