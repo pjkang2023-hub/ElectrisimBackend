@@ -5,6 +5,7 @@ artefact, and a PCC away from the grid whose first load flow, with the grid at t
 import math
 
 import pandapower as pp
+import pandas as pd
 import pytest
 
 import grid_code_pq_electrisim as gc
@@ -91,3 +92,37 @@ def test_a_cables_charging_is_not_an_artefact_and_more_than_it_still_is():
     assert gc._pq_q_unphysical(600.0, 200.0, 'min', ctx, (400.0, 0.0))
     assert gc._pq_q_unphysical(-385.0, 200.0, 'max', ctx, (400.0, 0.0))        # charging does not draw Q
     assert not gc._pq_q_unphysical(-385.0, 200.0, 'max', ctx, (0.0, 400.0))
+
+
+# --- the PCC at the level, not near it ---------------------------------------------------------------
+
+def _weak(slope, target, jump=None):
+    """A PCC that moves by `slope` times the grid's change, 1.0 at 1.0; `jump`: it skips 0.02 pu above that grid voltage."""
+    class Net:
+        def __init__(self, v):
+            v_pcc = 1.0 + slope * (v - 1.0) + (0.02 if jump is not None and v > jump else 0.0)
+            self.res_bus = pd.DataFrame({'vm_pu': [v, v_pcc]})
+    calls = []
+
+    def run(v_grid):
+        calls.append(v_grid)
+        return {'converged': True, 'net': Net(v_grid), 'limit_reason': None, 'q_pcc': 1.0, 'p_pcc': 1.0}
+    ctx = {'v_applied': target, 'pcc_bus_idx': 1, 'ext_grid_bus_idx': 0}
+    return gc._pq_at_pcc_voltage(ctx, run, lambda r: r.get('net') if r.get('converged') else None, 'max'), calls
+
+
+@pytest.mark.parametrize('slope', [0.5, 1.0, 1.9, 2.5, 4.0])
+@pytest.mark.parametrize('target', [0.9, 0.95, 1.05, 1.1])
+def test_the_pcc_is_at_the_level_however_much_it_moves(slope, target):
+    """From a slope of 2 the corrections never settled, and their sixth was reported, whatever its voltage."""
+    result, calls = _weak(slope, target)
+    assert result['converged']
+    assert result['net'].res_bus.at[1, 'vm_pu'] == pytest.approx(target, abs=gc._PQ_PCC_V_TOL)
+    assert len(calls) <= 12
+
+
+def test_a_level_the_pcc_skips_is_not_reported_as_reached():
+    grid_at = 1.0 + (0.95 - 0.01 - 1.0) / 2.5       # the PCC skips 0.94 to 0.96 there
+    result, calls = _weak(2.5, 0.95, jump=grid_at)
+    assert not result['converged'] and result['net'] is None and result['limit_reason'] == 'pcc_voltage'
+    assert len(calls) <= gc._PQ_PCC_V_ITER + gc._PQ_PCC_V_SEARCH
