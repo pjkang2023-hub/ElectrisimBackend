@@ -408,8 +408,35 @@ def _pq_tap_health_warnings(health):
     return msgs
 
 
-def _pq_q_unphysical(q_pcc, q_cap, direction, ctx):
-    """True when measured PCC Q cannot be a plant Qmax/Qmin (slack/tap artefact)."""
+def _pq_passive_q(net):
+    """
+    (Mvar supplied, Mvar drawn) by the network itself, whatever the plant does: the charging of its lines and cables,
+    its capacitors, its reactors and its loads, at up to 1.1 pu.
+    """
+    supplied, drawn = 0.0, 0.0
+    line = net.line[net.line['in_service'].astype(bool)] if len(net.line) else net.line
+    if len(line):
+        vn = net.bus.loc[line['from_bus'].astype(int), 'vn_kv'].to_numpy(dtype=float)
+        omega = 2.0 * math.pi * float(getattr(net, 'f_hz', 50.0) or 50.0)
+        c_nf = line['c_nf_per_km'].fillna(0.0) * line['length_km'] * line['parallel'].fillna(1.0)
+        supplied += float((omega * c_nf.to_numpy(dtype=float) * 1e-9 * vn ** 2).sum())
+    for table in ('shunt', 'load'):
+        df = net.get(table)
+        if df is None or not len(df):
+            continue
+        df = df[df['in_service'].astype(bool)]
+        q = df['q_mvar'].fillna(0.0) * (df['step'].fillna(1.0) if table == 'shunt' and 'step' in df.columns else 1.0)
+        supplied += float(-q[q < 0].sum())
+        drawn += float(q[q > 0].sum())
+    return 1.21 * supplied, 1.21 * drawn
+
+
+def _pq_q_unphysical(q_pcc, q_cap, direction, ctx, passive=(0.0, 0.0)):
+    """
+    True when measured PCC Q cannot be a plant Qmax/Qmin (slack/tap artefact). passive: what the network itself
+    supplies and draws (_pq_passive_q). Without it a wind farm's 275/400 kV cables, 385 Mvar of charging with the
+    plant at no Q, were taken for an artefact, and its Qmin points lost.
+    """
     if q_pcc is None:
         return False
     try:
@@ -418,12 +445,13 @@ def _pq_q_unphysical(q_pcc, q_cap, direction, ctx):
     except (TypeError, ValueError):
         return True
     pn = abs(float((ctx or {}).get('pn_mw') or 0.0))
-    limit = max(8.0 * max(cap, 1.0), 5.0 * max(pn, 1.0), 30.0)
+    supplied, drawn = passive
+    limit = max(8.0 * max(cap, 1.0), 5.0 * max(pn, 1.0), 30.0) + max(supplied, drawn)
     if abs(q) > limit:
         return True
-    if direction == 'max' and q < -max(8.0, 0.75 * max(cap, 1.0)):
+    if direction == 'max' and q < -max(8.0, 0.75 * max(cap, 1.0)) - drawn:
         return True
-    if direction == 'min' and q > max(8.0, 0.75 * max(cap, 1.0)):
+    if direction == 'min' and q > max(8.0, 0.75 * max(cap, 1.0)) + supplied:
         return True
     return False
 
@@ -1006,6 +1034,10 @@ def _pq_run_pf(net_pf, verbose_iwamoto=False, rc2=False, rc3=False, rcs=False, f
 #: that may take per trial.
 _PQ_PCC_V_TOL = 5e-4
 _PQ_PCC_V_ITER = 6
+#: Where the grid voltage starts when the usual start has no load flow, and how
+#: many more load flows the search for the level may then take.
+_PQ_PCC_V_STARTS = (1.05, 1.1, 1.2)
+_PQ_PCC_V_SEARCH = 24
 
 
 def _pq_at_pcc_voltage(ctx, run, net_of, direction=None):
@@ -1027,17 +1059,77 @@ def _pq_at_pcc_voltage(ctx, run, net_of, direction=None):
     key = (target, direction)
     v_grid = known.get(key, known.get((target, None), target))
     result = None
+    solved = []
     for _ in range(_PQ_PCC_V_ITER):
         result = run(v_grid)
         net = net_of(result) if result is not None else None
         if net is None:
-            return result
+            return _pq_search_pcc_voltage(ctx, run, net_of, target, v_grid, solved, result, known, key)
+        solved.append((v_grid, float(net.res_bus.at[ctx['pcc_bus_idx'], 'vm_pu'])))
         error = target - float(net.res_bus.at[ctx['pcc_bus_idx'], 'vm_pu'])
         if abs(error) <= _PQ_PCC_V_TOL:
             known[key] = v_grid
             return result
         v_grid += error
     return result
+
+
+def _pq_search_pcc_voltage(ctx, run, net_of, target, v_failed, solved, failure, known, key):
+    """
+    The PCC at the voltage level when a load flow on the way to it has no solution. A plant drawing Q far from the
+    grid pulls its own voltage down: with the grid at 0.90 pu there was no load flow, and the point was given up as
+    a divergence, while the grid at 1.02 pu holds that PCC at 0.92. From a grid voltage that solves, step to the
+    level by the slope of the last two, halfway back to the solved side after each failure. `failure`, the trial with
+    no load flow, comes back when none solves or the level lies past the last voltage that does.
+    """
+    tries = 0
+
+    def solve(v):
+        nonlocal tries
+        tries += 1
+        result = run(v)
+        net = net_of(result) if result is not None else None
+        return result, None if net is None else float(net.res_bus.at[ctx['pcc_bus_idx'], 'vm_pu'])
+
+    failed = [v_failed]
+    if not solved:
+        for v in _PQ_PCC_V_STARTS:
+            if v <= v_failed + 1e-9:
+                continue
+            result, v_pcc = solve(v)
+            if v_pcc is None:
+                failed.append(v)
+                continue
+            solved.append((v, v_pcc))
+            if abs(target - v_pcc) <= _PQ_PCC_V_TOL:
+                known[key] = v
+                return result
+            break
+    while solved and tries < _PQ_PCC_V_SEARCH:
+        v, v_pcc = min(solved, key=lambda s: abs(target - s[1]))
+        others = [s for s in solved if abs(s[0] - v) > 1e-9]
+        slope = 1.0
+        if others:
+            near = min(others, key=lambda s: abs(s[0] - v))
+            slope = max((near[1] - v_pcc) / (near[0] - v), 1.0)
+        guess = v + max(min((target - v_pcc) / slope, 0.05), -0.05)
+        walls = [f for f in failed if min(v, guess) - 1e-9 <= f <= max(v, guess) + 1e-9]
+        if walls:
+            wall = min(walls, key=lambda f: abs(f - v))
+            guess = 0.5 * (v + wall)
+            if abs(guess - v) < 1e-4:
+                break
+        result, got = solve(guess)
+        if got is None:
+            failed.append(guess)
+            continue
+        if any(abs(guess - s[0]) < 1e-9 for s in solved):
+            break
+        solved.append((guess, got))
+        if abs(target - got) <= _PQ_PCC_V_TOL:
+            known[key] = guess
+            return result
+    return failure
 
 
 def _pq_settle_and_freeze_taps(base_net, ctx, p_val, tap_bound):
@@ -1166,7 +1258,7 @@ def _pq_eval_trial_at(base_net, ctx, p_val, direction, frac_or_q, v_grid, tap_bo
         reason = 'overload'
     elif volt_viol:
         reason = 'voltage'
-    elif q_cap is not None and _pq_q_unphysical(q_pcc, q_cap, direction, ctx):
+    elif q_cap is not None and _pq_q_unphysical(q_pcc, q_cap, direction, ctx, _pq_passive_q(net_try)):
         unphysical = True
         reason = 'unphysical_q'
 
