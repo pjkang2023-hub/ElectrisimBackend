@@ -134,9 +134,18 @@ def zones(site, p, state=None):
                              'branches': sorted(br['id'] for br in site['branches']
                                                 if br['from_bus'] in ps and br['to_bus'] in ps),
                              'switches': sorted(w['id'] for w in inside if (w['from_bus'] in ps) != (w['to_bus'] in ps))})
-        # the zone's bus section at its default rate is one, however many sections: at a breaker, the largest there
+        # the zone's bus section at its default rate is one, however many sections: where its drawn bus nearest a
+        # breaker is (a section with none is a cable between two switches, its ends' nodes alone)
+        nodes = {f"{e['id']}{end}" for e in site['branches'] + site['transformers'] for end in ('.from', '.to', '.hv', '.lv')}
         at = {b for w in site['switches'] if w['id'] in members for b in (w['from_bus'], w['to_bus'])}
-        sections.sort(key=lambda x: (not at & set(x['buses']), -len(x['buses']), x['buses']))
+        away = {id(x): 0 for x in sections if at & set(x['buses'])}
+        for step in range(1, len(sections)):
+            reached = {i for x in sections if id(x) in away for i in x['switches']}
+            new = [x for x in sections if id(x) not in away and reached & set(x['switches'])]
+            if not new:
+                break
+            away.update((id(x), step) for x in new)
+        sections.sort(key=lambda x: (set(x['buses']) <= nodes, away.get(id(x), len(sections)), -len(x['buses']), x['buses']))
         out.append({'id': '+'.join(sorted(buses))[:60], 'buses': sorted(buses), 'members': members, 'tx': tx,
                     'branches': branches, 'kind': '87T' if tx and not cable else '87L' if cable else '87B',
                     'sections': sections})

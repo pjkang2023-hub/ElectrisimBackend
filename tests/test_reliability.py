@@ -477,3 +477,26 @@ def test_the_monte_carlo_replays_a_divided_zone_as_the_enumeration_found_it(tie)
     net = rel.Network(site, site['islands'][0], dict(rel.DEFAULTS, **params))
     for e in events:
         assert rel._replay(net, e['recipe'], 'hot', 1.0, 1.0, None, {}) == pytest.approx((e['it_hot'], e['aux']))
+
+
+_ETAP_SWITCHES = {'SW_LA2': ('A1', 'LA2', 'l', 'true'), 'SW_LA1E': ('A1', 'LA1', 'l', 'true'),
+                  'SW_LB2': ('B1', 'LB2', 'l', 'true'), 'TIE': ('A2', 'B2', 'b', 'false')}
+
+
+@pytest.mark.parametrize('names, mwh, village_h', [
+    (('SW_LA2', 'TIE'), 15.918708, 2.547333), (('SW_LA1E', 'SW_LA2', 'SW_LB2'), 13.067667, 2.547333),
+    (('SW_LA1E', 'SW_LA2', 'SW_LB2', 'TIE'), 9.210375, 0.630667)])
+def test_several_switches_and_an_open_tie_agree_with_etap(names, mwh, village_h):
+    """ETAP 19.0.1 again. With the cable LA1 a section of its own, the bus section's default rate is still A1's."""
+    d = _radial(None)
+    of = lambda n: next(v['name'] for v in d.values() if isinstance(v, dict) and v.get('userFriendlyName') == n)  # noqa: E731
+    for i, n in enumerate(names):
+        bus, element, et, closed = _ETAP_SWITCHES[n]
+        d[str(900 + i)] = {'typ': f'Switch{9 + i}', 'id': n, 'name': n, 'userFriendlyName': n, 'bus': of(bus),
+                           'element': of(element), 'et': et, 'type': 'LBS', 'closed': closed, 'in_ka': '0', 'z_ohm': '0'}
+    total = lambda: sum(e['freq'] * e['aux'] for e in rel.study(d)['events'] if e['class'] == 'zone')  # noqa: E731
+    assert total() == pytest.approx(mwh, rel=1e-6)
+    for v in d.values():
+        if isinstance(v, dict) and str(v.get('typ', '')).startswith('Load') and v['userFriendlyName'] != 'Village A':
+            v['p_mw'] = 0
+    assert total() / 1.5 == pytest.approx(village_h, rel=1e-5)
