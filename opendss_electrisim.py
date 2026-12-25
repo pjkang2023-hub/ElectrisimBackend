@@ -5351,6 +5351,89 @@ def _opendss_read_bus_sc(dss_mod, kappa=1.8, vn_kv_ll=None):
     return ikss_ka, ip_ka, ikss_ka, rk_ohm, xk_ohm
 
 
+def _opendss_complex_list(arr):
+    """An OpenDSS complex array (flat re, im, re, im ... or complex) as complex numbers."""
+    try:
+        seq = list(arr) if arr is not None else []
+    except TypeError:
+        return []
+    if seq and isinstance(seq[0], complex):
+        return [complex(v) for v in seq]
+    return [complex(float(seq[i]), float(seq[i + 1])) for i in range(0, len(seq) - 1, 2)]
+
+
+def _opendss_unbalanced_fault_ka(dss_mod, fault_type, vn_kv_ll):
+    """
+    The active bus's bolted two-phase ('2ph', clear of earth) or single-phase to earth ('1ph') fault current in kA,
+    from its open-circuit voltages and short-circuit impedance matrix, on the phase or pair that draws most. A bus
+    without the phases for it draws none. The study returned the three-phase current for both.
+    """
+    def read():
+        nodes = [int(k) for k in (dss_mod.Bus.Nodes() or [])]
+        return nodes, _opendss_complex_list(dss_mod.Bus.ZscMatrix()), _opendss_complex_list(dss_mod.Bus.Voc())
+
+    nodes, z, v = read()
+    if len(z) != len(nodes) ** 2 or not any(abs(k) > 0 for k in z):
+        dss_mod.Bus.ZscRefresh()
+        nodes, z, v = read()
+    n = len(nodes)
+    if not n or len(z) != n * n:
+        return 0.0
+    try:
+        v_ln = float(vn_kv_ll) * 1000.0 / math.sqrt(3.0)
+    except (TypeError, ValueError):
+        v_ln = 0.0
+    if v_ln <= 0:
+        v_ln = float(dss_mod.Bus.kVBase() or 0) * 1000.0
+    if len(v) != n or max(abs(k) for k in v) < 1.0:      # a cold fault study leaves Voc empty
+        v = [cmath.rect(v_ln, -2 * math.pi / 3 * (node - 1)) for node in nodes]
+    phases = [i for i, node in enumerate(nodes) if node in (1, 2, 3)]
+    if fault_type == '1ph':
+        loops = [(abs(v[i]), abs(z[i * n + i])) for i in phases]
+    else:
+        loops = [(abs(v[i] - v[j]), abs(z[i * n + i] + z[j * n + j] - z[i * n + j] - z[j * n + i]))
+                 for k, i in enumerate(phases) for j in phases[k + 1:]]
+    amps = [u / zz for u, zz in loops if zz > 0 and math.isfinite(u) and math.isfinite(zz)]
+    return max(amps) / 1000.0 if amps else 0.0
+
+
+def _opendss_set_grid_zero_sequence(in_data, BusbarsDictVoltage, BusbarsDictConnectionToName, circuit_source,
+                                    execute_dss_command):
+    """
+    Each external grid's zero-sequence impedance from the X0/X and R0/X0 entered on it, as the IEC study takes it,
+    for an earth fault. The load flow's own is Un^2 / s_sc_min_mva, whatever X0/X is.
+    """
+    for elem in in_data.values():
+        if not isinstance(elem, dict) or not str(elem.get('typ', '')).startswith('External Grid'):
+            continue
+        x0x, r0x0 = _opendss_float(elem.get('x0x_max')), _opendss_float(elem.get('r0x0_max'))
+        name = _sanitize_opendss_name(elem.get('name', ''))
+        bus = BusbarsDictConnectionToName.get(elem.get('bus')) or _sanitize_opendss_name(elem.get('bus', ''))
+        thev = _thevenin_impedance_ohm(BusbarsDictVoltage.get(bus) or 0, _opendss_float(elem.get('s_sc_max_mva')) or 10000.0,
+                                       _opendss_float(elem.get('rx_max')))
+        if x0x <= 0 or thev is None:
+            continue
+        r1, x1 = thev[:2]
+        x0 = x0x * x1
+        source = 'source' if name == circuit_source else name
+        execute_dss_command(f'Edit Vsource.{source} R1={r1:.6f} X1={x1:.6f} R0={r0x0 * x0:.6f} X0={x0:.6f}')
+
+
+def _opendss_line_z0_note(in_data):
+    """The note naming the lines with no zero-sequence data of their own, as in the IEC and ANSI studies, or None."""
+    from pandapower_electrisim import line_z0_placeholder_note
+    rows = []
+    for elem in in_data.values():
+        if (not isinstance(elem, dict) or not re.fullmatch(r'Line\d*', str(elem.get('typ', '')).strip())
+                or str(elem.get('in_service', True)).strip().lower() in ('false', 'no', '0')):
+            continue
+        given = [str(elem.get(k) if elem.get(k) is not None else '').strip() for k in ('r0_ohm_per_km', 'x0_ohm_per_km')]
+        rows.append((str(elem.get('userFriendlyName') or elem.get('name', '')),
+                     _opendss_float(elem.get('r_ohm_per_km')), _opendss_float(elem.get('x_ohm_per_km')),
+                     _opendss_float(given[0]), _opendss_float(given[1]), '' in given))
+    return line_z0_placeholder_note(rows, "OpenDSS's own default")
+
+
 def _opendss_any_bus_isc_ready(dss_mod, min_amp=1.0):
     """True when FaultStudy actually filled Isc (not milliamps from Voc≈0)."""
     try:
@@ -5389,6 +5472,8 @@ def shortcircuit(in_data, frequency=50, fault_type='3ph', export_open_dss_result
         if export_open_dss_results or export_commands:
             opendss_commands.append(command)
 
+    fault_type = fault_type if fault_type in ('3ph', '2ph', '1ph') else '3ph'
+    _reset_opendss_warnings()
     f = int(frequency) if frequency else 50
     ext_scan = _prescan_external_grid(in_data)
     kappa = 1.8  # Peak current factor for ip_ka = kappa * sqrt(2) * ikss_ka
@@ -5435,6 +5520,9 @@ def shortcircuit(in_data, frequency=50, fault_type='3ph', export_open_dss_result
                     vn_kv_ll = BusbarsDictVoltage.get(matched_bus_id)
                     ikss_ka, ip_ka, ith_ka, rk_ohm, xk_ohm = _opendss_read_bus_sc(
                         dss, kappa, vn_kv_ll)
+                    if fault_type != '3ph':
+                        ikss_ka = _opendss_unbalanced_fault_ka(dss, fault_type, vn_kv_ll)
+                        ip_ka, ith_ka = kappa * math.sqrt(2) * ikss_ka, ikss_ka
                     print(f"[OpenDSS SC] Bus {actual_bus_name}: ikss_ka={ikss_ka:.6f} "
                           f"rk={rk_ohm:.6f} xk={xk_ohm:.6f}")
                     collected.append(BusbarScOut(
@@ -5496,6 +5584,9 @@ def shortcircuit(in_data, frequency=50, fault_type='3ph', export_open_dss_result
                  _circuit_source) = create_other_elements(
                     in_data, dss, BusbarsDictVoltage, BusbarsDictConnectionToName,
                     export_commands, opendss_commands, execute_dss_command, generator_conn='wye')
+                if fault_type == '1ph':
+                    _opendss_set_grid_zero_sequence(in_data, BusbarsDictVoltage, BusbarsDictConnectionToName,
+                                                    _circuit_source, execute_dss_command)
             except ValueError as ve:
                 return json.dumps({"error": str(ve)})
             except Exception as e:
@@ -5565,6 +5656,11 @@ def shortcircuit(in_data, frequency=50, fault_type='3ph', export_open_dss_result
             "standard": "opendss_fault_study",
         },
     }
+    z0_note = _opendss_line_z0_note(in_data) if fault_type == '1ph' else None
+    if z0_note:
+        _opendss_warn(z0_note)
+    if _opendss_warnings:
+        result["warnings"] = list(_opendss_warnings)
     if export_commands and opendss_commands:
         result["opendss_commands"] = '\n'.join(opendss_commands)
     return json.dumps(result, separators=(',', ':'))
