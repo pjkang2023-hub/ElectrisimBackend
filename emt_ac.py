@@ -19,6 +19,9 @@ load-flow state.
   transformer takes it out. A bus coupler or a switch at a line's end that a
   timed event trips or closes is a breaker: a switch per phase, each pole
   opening at its current's zero.
+- What the load flow leaves dead behind an open switch that a timed event
+  closes (emt_dead_section): built at zero voltage, its loads and shunts at
+  their nominal power, and energised by the closing - if it holds no source.
 
 The run starts in the circuit's own AC steady state (emt_solver's phasor
 solution at the grid frequency), the sources' voltages taken from the load
@@ -31,12 +34,16 @@ import re
 
 import numpy as np
 
+import emt_dead_section
 from dc_fault_electrisim import _f, _label, _row_id
 from emt_solver import R_BIAS
 
 SQ2 = math.sqrt(2.0)
 A120 = 2.0 * math.pi / 3.0
 _VG = re.compile(r'^\s*(YN|Y|D|Z)(yn|y|d|z)(\d{1,2})?\s*$')
+# ohm: an open breaker onto a dead section, which the solver's own 1e7 against R_BIAS would start at a tenth of the grid's
+# voltage where the section has no other path to earth.
+_R_OPEN_DEAD = 1e10
 _SUPPORTED_CLOCKS = {('Y', 'Y'): (0, 6), ('D', 'D'): (0, 6), ('D', 'Y'): (1, 5, 7, 11), ('Y', 'D'): (1, 5, 7, 11)}
 
 
@@ -192,6 +199,10 @@ class AcBuilder:
         # Switches the run's timed events operate (their names), as breakers: bus couplers, and switches at a
         # line's end ((line, bus) -> switch index, built with the line).
         self.event_switches = set()
+        self.event_closes = set()    # those a "close" event names
+        self.dead = emt_dead_section.DeadSections()   # what they energise
+        self.not_operated = {}       # a switch's names -> why the run's events on it are not modelled
+        self.line_ends = {}          # a dead line's open end: (line, 'from' | 'to') -> its nodes
         self.breakers = []
         self.line_end_breakers = {}
 
@@ -215,6 +226,7 @@ class AcBuilder:
             self.vn[b] = float(net.bus.at[b, 'vn_kv']) * 1e3
         if not self.nodes:
             return self
+        self._dead_sections()
         self._open_switches = self._switches()
         self._line_events()
         self._series_ups()
@@ -228,12 +240,59 @@ class AcBuilder:
         self._energised_shunt()
         self._energised_trafo()
         self._generation()
+        if self.dead:
+            self._hold_dead()
         for table in ('impedance', 'ward', 'xward', 'dcline'):
             if table in net and len(net[table]) and net[table]['in_service'].astype(bool).any():
                 self.left_out.add(table)
         if self.left_out:
             self.warnings.append('Left out of the EMT study so far: ' + ', '.join(sorted(self.left_out)) + '.')
         return self
+
+    def _dead_sections(self):
+        """The dead sections the run's close events energise: their buses' nodes, and what is said of them."""
+        net = self.net
+        closes = {si for si in net.switch.index if not bool(net.switch.at[si, 'closed']) and self._operated(si, self.event_closes)}
+        self.dead = dead = emt_dead_section.plan(net, set(self.nodes), closes, lambda table, i: _label(net, table, i))
+        for b in dead.buses:
+            self.nodes[b] = [self.ckt.node(f"{_label(net, 'bus', b)} {p}") for p in 'abc']
+            self.vn[b] = float(net.bus.at[b, 'vn_kv']) * 1e3
+        for si, why in dead.reasons.items():
+            self._not_operated(si, f'closing it is not modelled, so it stays open: {why}.')
+        if not dead:
+            return
+        here = set(dead.buses)
+        on = lambda table, *cols: [i for i in net[table].index if bool(net[table].at[i, 'in_service'])
+                                   and any(int(net[table].at[i, c]) in here for c in cols)] if table in net and len(net[table]) else []
+        lines = sorted(set(dead.lines) | set(on('line', 'from_bus', 'to_bus')))
+        parts = [f"{kind} {', '.join(names[:8])}" + (f' and {len(names) - 8} more' if len(names) > 8 else '') for kind, names in
+                 (('buses', [_label(net, 'bus', b) for b in dead.buses]), ('lines', [_label(net, 'line', li) for li in lines])) if names]
+        text = 'Without voltage at the start, energised by the closing events: ' + '; '.join(parts) + '.'
+        if on('load', 'bus') or on('asymmetric_load', 'bus'):
+            text += ' Loads there are constant impedances at their nominal power.'
+        if on('motor', 'bus'):
+            text += ' Motors there are constant impedances at their rated power: their starting current is not shown.'
+        if (on('trafo', 'hv_bus', 'lv_bus') or on('trafo3w', 'hv_bus', 'mv_bus', 'lv_bus')):
+            if str(self.params.get('trafo_saturation') or '').strip().lower() != 'all' or on('trafo3w', 'hv_bus'):
+                text += ' Transformers there whose cores are not modelled as saturable (trafo_saturation, two-winding units) show no inrush.'
+        self.warnings.append(text)
+
+    def _hold_dead(self):
+        """Each part of a dead section nothing joins to earth while its breakers are open, held there through R_BIAS:
+        it would otherwise float, at whatever its open breakers' leakage brought it."""
+        root, join = self._joined(open_switches=False)
+        ends = [self.nodes[b] for b in self.dead.buses] + list(self.line_ends.values())
+        for nodes in ends:
+            for k in nodes:
+                if root(k) != root(0):
+                    self.ckt.add_r(k, 0, R_BIAS)
+                    join(k, 0)
+
+    def _not_operated(self, si, why):
+        net = self.net
+        for name in {str(net.switch.at[si, 'name']), str(_row_id(net, 'switch', si)), _label(net, 'switch', si)}:
+            self.not_operated[name] = why
+        self.warnings.append(f"Switch {_label(net, 'switch', si)}: {why}")
 
     def _switches(self):
         """Close bus couplers; return the lines and transformers an open switch takes out. A switch a timed event
@@ -247,33 +306,40 @@ class AcBuilder:
             if et == 'b':
                 if operated and bus in self.nodes and el in self.nodes:
                     self._breaker(si, self.nodes[bus], self.nodes[el], closed)
+                elif operated and si not in self.dead.reasons:
+                    self._not_operated(si, 'it is not in the EMT study, because nothing supplies the buses it joins at the start'
+                                       + ('.' if closed else ' and no event closes it.'))
                 elif closed and bus in self.nodes and el in self.nodes:
                     for k in range(3):
                         ckt.add_r(self.nodes[bus][k], self.nodes[el][k], 1e-4)
+            elif et == 'l' and el in self.dead.lines:
+                if si in self.dead.breakers or (closed and operated):
+                    self.line_end_breakers[(el, bus)] = si      # built with the line (_lines)
             elif not closed and et in ('l', 't'):
-                if operated:
-                    self.warnings.append(f"Switch {_label(net, 'switch', si)} is open at the start: closing it "
-                                         'onto a line or transformer is not modelled; it stays open.')
+                if operated and si not in self.dead.reasons:
+                    self._not_operated(si, 'it is open at the start and no event closes it.')
                 out.add(('line' if et == 'l' else 'trafo', el))
             elif operated and et == 'l':
                 self.line_end_breakers[(el, bus)] = si      # built with the line (_lines)
             elif operated:
-                self.warnings.append(f"Switch {_label(net, 'switch', si)}: only bus couplers and switches at a line's "
-                                     'end can be operated in the EMT study; it stays closed.')
+                if si not in self.dead.reasons:
+                    self._not_operated(si, "only bus couplers and switches at a line's end can be operated in the EMT study; "
+                                           'it stays closed.')
         return out
 
-    def _operated(self, si):
-        """Whether a timed event names switch si (by its name, id or label)."""
+    def _operated(self, si, events=None):
+        """Whether a timed event names switch si (by its name, id or label); ``events``: of these only."""
         net = self.net
         names = {str(net.switch.at[si, 'name']), str(_row_id(net, 'switch', si)), _label(net, 'switch', si)}
-        return bool(names & self.event_switches)
+        return bool(names & (self.event_switches if events is None else events))
 
     def _breaker(self, si, a, b, closed):
         """Switch si as a breaker between nodes a and b, a switch per phase: opened by a trip event, each pole at
         its current's zero, as a circuit breaker interrupts; closed by a close event, all poles at once."""
+        r_off = {'r_off': _R_OPEN_DEAD} if si in self.dead.breakers else {}
         rec = {'switch': si, 'label': _label(self.net, 'switch', si),
                'names': {str(self.net.switch.at[si, 'name']), str(_row_id(self.net, 'switch', si)), _label(self.net, 'switch', si)},
-               'switches': [self.ckt.add_switch(a[ph], b[ph], closed=closed) for ph in range(3)],
+               'switches': [self.ckt.add_switch(a[ph], b[ph], closed=closed, **r_off) for ph in range(3)],
                'opening': False, 'last': [None] * 3, 'operations': []}
         self.breakers.append(rec)
         self.series.append(('Breaker', rec['label'], _row_id(self.net, 'switch', si), rec['label'],
@@ -328,7 +394,8 @@ class AcBuilder:
         (its shift_degree) moves the buses beyond it.
         """
         net = self.net
-        adj = {b: [] for b in self.nodes}
+        dead = set(self.dead.buses)      # no angle to give: nothing there starts from the load flow
+        adj = {b: [] for b in self.nodes if b not in dead}
         for li in net.line.index:
             fb, tb = int(net.line.at[li, 'from_bus']), int(net.line.at[li, 'to_bus'])
             if fb in adj and tb in adj:
@@ -631,7 +698,10 @@ class AcBuilder:
         trips = {tr['line']: tr for tr in self.line_trips}
         for li in net.line.index:
             fb, tb = int(net.line.at[li, 'from_bus']), int(net.line.at[li, 'to_bus'])
-            if not bool(net.line.at[li, 'in_service']) or fb not in self.nodes or tb not in self.nodes or ('line', li) in self._open_switches:
+            dead = self.dead.lines.get(li)       # a dead line with an open switch: its open ends are its own nodes
+            if not bool(net.line.at[li, 'in_service']) or ('line', li) in self._open_switches:
+                continue
+            if dead is None and (fb not in self.nodes or tb not in self.nodes):
                 continue
             km = _f(net.line.at[li, 'length_km'], 1.0)
             par = max(_f(net.line.at[li, 'parallel'], 1.0), 1.0) if 'parallel' in net.line.columns else 1.0
@@ -642,15 +712,19 @@ class AcBuilder:
             x0 = x0 if x0 > 0 else x1
             c0 = c0 if c0 > 0 else c1
             label = _label(net, 'line', li)
-            start, stop = self.nodes[fb], self.nodes[tb]
+            for side in ('from', 'to') if dead else ():
+                if dead[side] == 'open':
+                    self.line_ends[(li, side)] = [ckt.node(f'{label} open {side} end {p}') for p in 'abc']
+            start = self.line_ends.get((li, 'from')) or self.nodes[fb]
+            stop = self.line_ends.get((li, 'to')) or self.nodes[tb]
             trip = trips.get(li)
             if trip is not None:
                 # Its breakers, one per phase at each end, between its bus and its own end.
                 own_ends = []
-                for bus, side in ((fb, 'from'), (tb, 'to')):
+                for bus_nodes, side in ((start, 'from'), (stop, 'to')):
                     end = [ckt.node(f'{label} {side} end {p}') for p in 'abc']
                     for ph in range(3):
-                        trip['switches'].append(ckt.add_switch(self.nodes[bus][ph], end[ph], closed=True))
+                        trip['switches'].append(ckt.add_switch(bus_nodes[ph], end[ph], closed=True))
                         trip['opened'].append(None)
                         trip['last'].append(None)
                     own_ends.append(end)
@@ -660,7 +734,9 @@ class AcBuilder:
                 si = self.line_end_breakers.get((li, bus))
                 if si is not None:
                     end = [ckt.node(f'{label} {side} breaker {p}') for p in 'abc']
-                    self._breaker(si, start if side == 'from' else stop, end, True)
+                    self._breaker(si, start if side == 'from' else stop, end, bool(net.switch.at[si, 'closed']))
+                    if si in self.dead.breakers:
+                        self.line_ends[(li, side)] = end
                     if side == 'from':
                         start = end
                     else:
@@ -670,10 +746,10 @@ class AcBuilder:
             if target and target in (str(self.net.line.at[li, 'name']), str(_row_id(self.net, 'line', li)), label):
                 mid = [ckt.node(f'{label} series scan {p}') for p in 'abc']
                 ks = [ckt.add_rl(start[ph], mid[ph], 1e-6, 0.0, controlled=True) for ph in range(3)]
-                self.middlebrook = {'bus_nodes': list(start), 'line_nodes': mid, 'ks': ks, 'vn': self.vn[fb], 'label': label}
+                self.middlebrook = {'bus_nodes': list(start), 'line_nodes': mid, 'ks': ks, 'vn': float(net.bus.at[fb, 'vn_kv']) * 1e3, 'label': label}
                 start = mid
             ups = self.series_ups.get(li)
-            if ups is not None:
+            if ups is not None and dead is None:
                 # A series-reactor UPS: its static disconnect before the reactor, its bypass around both.
                 end = [ckt.node(f'{label} disconnect {p}') for p in 'abc']
                 ups['disconnect'] = [ckt.add_switch(start[ph], end[ph], closed=True) for ph in range(3)]
@@ -757,10 +833,15 @@ class AcBuilder:
             if str(self.params.get('trafo_saturation') or '').strip().lower() == 'all':
                 self.sat_cores.extend(self._saturable_cores(unit, self._remanence()))
         if 'trafo3w' in net and len(net.trafo3w):
+            dead = set(self.dead.buses)
+            opened = {int(net.switch.at[si, 'element']) for si in net.switch.index
+                      if net.switch.at[si, 'et'] == 't3' and not bool(net.switch.at[si, 'closed'])} if dead else set()
             for ti in net.trafo3w.index:
                 buses = [int(net.trafo3w.at[ti, k]) for k in ('hv_bus', 'mv_bus', 'lv_bus')]
                 if not bool(net.trafo3w.at[ti, 'in_service']) or any(b not in self.nodes for b in buses):
                     continue
+                if ti in opened and dead & set(buses):
+                    continue          # its open switch keeps it from the dead section
                 self._trafo3w(ti, *[self.nodes[b] for b in buses])
 
     def _remanence(self):
@@ -995,7 +1076,8 @@ class AcBuilder:
         that keeps it stable, as the load falls to nothing.
         """
         ckt, w = self.ckt, self.w
-        v_ll = float(self.net.res_bus.at[b, 'vm_pu']) * self.vn[b]
+        dead = b in self.dead.buses
+        v_ll = (1.0 if dead else float(self.net.res_bus.at[b, 'vm_pu'])) * self.vn[b]
         star = ckt.node(f'{label} star point')
         ckt.add_r(star, 0, R_BIAS)
         parts = {'i_r': [], 'i_rl': [], 'i_c': []}       # its branches, phase by phase, for its measured power
@@ -1022,7 +1104,7 @@ class AcBuilder:
             if profile is not None:
                 profile['measure'] = ('ac', self.nodes[b], star, parts)
             if uv > 0 or cp or named:
-                ld.update(event=1.0, ups=1.0, v_f=v_ll / self.vn[b], t_last=0.0, cp=cp, ups_at=None, min_ups=1.0,
+                ld.update(event=1.0, ups=1.0, v_f=0.0 if dead else v_ll / self.vn[b], t_last=0.0, cp=cp, ups_at=None, min_ups=1.0,
                           uv=(uv, min(max(_f(row.get('uv_floor_pu'), 0.0), 0.0), 1.0),
                               max(_f(row.get('uv_restore_s'), 10.0), 1e-3)) if uv > 0 else None)
                 self.dyn_loads.append(ld)
@@ -1093,7 +1175,11 @@ class AcBuilder:
                     continue
                 if table == 'shunt' and self._filter_shunt(i, b):
                     continue
-                self._impedance_load(b, _f(net[res].at[i, 'p_mw']), _f(net[res].at[i, 'q_mvar']), _label(net, table, i),
+                if b in self.dead.buses:
+                    p, q = emt_dead_section.nominal_power(net, table, i, self.vn[b] / 1e3)
+                else:
+                    p, q = _f(net[res].at[i, 'p_mw']), _f(net[res].at[i, 'q_mvar'])
+                self._impedance_load(b, p, q, _label(net, table, i),
                                      self.profiles.get(i) if table == 'load' else None)
         if 'asymmetric_load' in net and len(net.asymmetric_load):
             for i in net.asymmetric_load.index:
@@ -1112,6 +1198,19 @@ class AcBuilder:
         the circuit is built, converters and all. Returns their labels.
         """
         ckt = self.ckt
+        root, _ = self._joined()
+        held = []
+        for b, nodes in self.nodes.items():
+            if any(root(k) != root(0) for k in nodes):
+                for k in nodes:
+                    ckt.add_r(k, 0, R_BIAS)
+                held.append(_label(self.net, 'bus', b))
+        return held
+
+    def _joined(self, open_switches=True):
+        """The circuit's nodes by what joins them, node 0 being earth: (root(node), join(a, b)). ``open_switches``:
+        whether an open switch joins its nodes."""
+        ckt = self.ckt
         parent = list(range(len(ckt.labels)))
 
         def root(x):
@@ -1125,19 +1224,14 @@ class AcBuilder:
 
         for br in ckt.rl:
             join(br[0], br[1])
-        for table in (ckt.c, ckt.r, ckt.sw, ckt.d, ckt.arr):
+        switches = ckt.sw if open_switches else [sw for sw in ckt.sw if sw[2]]
+        for table in (ckt.c, ckt.r, switches, ckt.d, ckt.arr):
             for a, b, *_ in table:
                 join(a, b)
         for a, b, *_ in ckt.cp:
             for x, y in zip(a, b):
                 join(x, y)
-        held = []
-        for b, nodes in self.nodes.items():
-            if any(root(k) != root(0) for k in nodes):
-                for k in nodes:
-                    ckt.add_r(k, 0, R_BIAS)
-                held.append(_label(self.net, 'bus', b))
-        return held
+        return root, join
 
     def _filter_shunt(self, i, b, ends=None):
         """
@@ -1330,7 +1424,7 @@ class AcBuilder:
         ckt, w, net = self.ckt, self.w, self.net
         row = net.asymmetric_load.loc[i]
         scale = _f(row.get('scaling', 1.0), 1.0)
-        v_ll = (float(net.res_bus.at[b, 'vm_pu']) if b in net.res_bus.index else 1.0) * self.vn[b]
+        v_ll = (float(net.res_bus.at[b, 'vm_pu']) if b in net.res_bus.index and b not in self.dead.buses else 1.0) * self.vn[b]
         delta = str(row.get('type', 'wye')).strip().lower() == 'delta'
         nodes = self.nodes[b]
         label = _label(net, 'asymmetric_load', i)
