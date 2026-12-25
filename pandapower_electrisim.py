@@ -7108,6 +7108,10 @@ def create_other_elements(in_data,net,x, Busbars):
                 line_params['max_loading_percent'] = _mlp_line
 
             # Call the function with the prepared parameters
+            if any(str(in_data[x].get(k) if in_data[x].get(k) is not None else '').strip() == ''
+                   for k in ('r0_ohm_per_km', 'x0_ohm_per_km')):
+                net.electrisim_lines_without_z0 = [*(getattr(net, 'electrisim_lines_without_z0', None) or []),
+                                                   line_params['name']]
             line_idx = _line_rows.add(**line_params)
             LinesDict[in_data[x]['name']] = line_idx
             _ufn_ln = in_data[x].get('userFriendlyName')
@@ -11971,6 +11975,50 @@ _SC_1PH_TRAFO3W_GROUPS = (
 )
 
 
+# The zero-sequence impedance a new line gets in the editor (lineBaseDialog.js), r0 and x0 alike, in ohm/km:
+# there so that OpenDSS runs, not anything's data.
+LINE_Z0_PLACEHOLDER_OHM_PER_KM = 0.1
+
+
+def _electrisim_line_z0_placeholder_message(net):
+    """
+    The lines an earth fault takes with no zero-sequence data of their own - r0 and x0 both still the new line's
+    0.1 ohm/km, or none sent - in one line, or None. 46 of the 51 templates with lines have it on every line,
+    mostly below the line's own positive sequence, where a real line's is some three times it: their earth-fault
+    currents came out too high, and nothing said so.
+    """
+    lines = net.line[net.line['in_service'].astype(bool)]
+    lines = lines[[not _electrisim_is_aux(net.line, i) and not _electrisim_is_hidden(net.line, i) for i in lines.index]]
+    if not len(lines) or not {'r0_ohm_per_km', 'x0_ohm_per_km'} <= set(lines.columns):
+        return None
+    r0, x0 = lines['r0_ohm_per_km'].astype(float), lines['x0_ohm_per_km'].astype(float)
+    unset = lines['name'].isin(getattr(net, 'electrisim_lines_without_z0', None) or ())
+    bare = lines[(np.isclose(r0, LINE_Z0_PLACEHOLDER_OHM_PER_KM, rtol=1e-9, atol=0)
+                  & np.isclose(x0, LINE_Z0_PLACEHOLDER_OHM_PER_KM, rtol=1e-9, atol=0)) | unset]
+    if not len(bare):
+        return None
+    names = getattr(net, 'user_friendly_names', None) or {}
+    if len(bare) == len(lines) and len(lines) > 1:
+        which = f"All {len(lines)} lines have"
+    else:
+        labels = [str(names.get(n, n)) for n in bare['name'].iloc[:5]]
+        more = len(bare) - len(labels)
+        which = (f"{len(bare)} of {len(lines)} lines {'has' if len(bare) == 1 else 'have'}"
+                 f" ({', '.join(labels)}{f' and {more} more' if more else ''})")
+    below = int((np.hypot(r0, x0) < np.hypot(lines['r_ohm_per_km'].astype(float),
+                                             lines['x_ohm_per_km'].astype(float)))[bare.index].sum())
+    effect = ("so the earth-fault currents are probably too high" if 2 * below > len(bare)
+              else "so the earth-fault currents may be wrong")
+    missing = int(unset[bare.index].sum())
+    value = [] if missing == len(bare) else [
+        f"the value a new line starts with (r0 = x0 = {LINE_Z0_PLACEHOLDER_OHM_PER_KM:g} ohm/km)"]
+    if missing:
+        value.append("1 ohm/km taken where nothing is entered")
+    return (f"{which} no zero-sequence data of {'its' if len(bare) == 1 else 'their'} own, only "
+            f"{' or '.join(value)}, {effect}. Enter r0_ohm_per_km and "
+            "x0_ohm_per_km from the line's or cable's data; a line's are often about three times its r and x.")
+
+
 def _sc_missing_zero_sequence_data(net):
     """
     What a single-phase fault needs and the network lacks, one line each:
@@ -12225,6 +12273,9 @@ def shortcircuit(net, in_data, in_data_full=None, export_python=False, Busbars=N
                   'or take the element out of service'
             )
         if fault_type == '1ph':
+            placeholder = _electrisim_line_z0_placeholder_message(net)
+            if placeholder:
+                _electrisim_warn(net, placeholder)
             _electrisim_fold_neutral_impedance(net, iec_options['lv_tol_percent'])
         sc.calc_sc(
             net,
