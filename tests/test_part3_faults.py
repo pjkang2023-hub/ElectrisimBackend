@@ -244,7 +244,8 @@ def test_what_no_breaker_clears_is_said():
     site['buses'].append({'id': 'FAR', 'v_nom_kv': 33.0})
     site['transformers'].append({'id': 'T_FAR', 'hv_bus': 'FAR', 'lv_bus': 'G2_LV'})
     assert rel.unprotected_zones(site, dict(rel.DEFAULTS)) == \
-        ['No breaker is drawn that clears a fault on T_FAR, T_G2: not counted.']
+        ['No breaker is drawn that clears a fault on T_FAR, T_G2: '
+         'each is counted as an outage of all it is connected to.']
 
 
 # --- Load flow: a generator beyond its reactive limits ------------------------------------------------

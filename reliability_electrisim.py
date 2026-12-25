@@ -5,7 +5,8 @@ The network is cut into protection zones by its breakers (each connected set of 
 by branches and by closed switches that clear no fault - load, load-break and disconnecting ones - a transformer's LV
 terminal up to its own LV breaker with it). Those switches divide a zone into sections: a fault anywhere in it trips all
 of it, and after restore_min the failed section alone is isolated for its repair, the rest supplied again where it still
-has a path to a source. Each zone fails at the
+has a path to a source. A fault that no breaker on its own side of a transformer clears trips the one beyond it, and with
+none drawn the whole network it is connected to. Each zone fails at the
 sum of its elements' rates - its bus section, its transformers (each with its tap), its cables per km - and every
 zone fault is followed through its clearing:
 
@@ -103,9 +104,30 @@ def zones(site, p, state=None):
     for t in site['transformers']:
         if terminal(t):
             join(t['hv_bus'], t['lv_bus'])
+    # each of these counts a bus section at the default rate; a zone is as many as no breaker parts: a fault behind a
+    # transformer with none on its low-voltage side trips the one on its high-voltage side
+    levels = {}
+    for b in mv:
+        levels.setdefault(find(b), []).append(b)
+    for t in site['transformers']:
+        join(t['hv_bus'], t['lv_bus'])
     comps = {}
     for b in mv:
         comps.setdefault(find(b), []).append(b)
+    # What goes dead with them below zone_kv: all that no breaker (and, once isolated, no open switch) parts from them.
+    everything = [b['id'] for b in site['buses']]
+    find_i, join_i = _uf(everything)
+    find_t, join_t = _uf(everything)
+    for e, f, t in [(e, 'from_bus', 'to_bus') for e in site['branches']] + \
+            [(e, 'hv_bus', 'lv_bus') for e in site['transformers']]:
+        join_i(e[f], e[t])
+        join_t(e[f], e[t])
+    for w in inside:
+        join_t(w['from_bus'], w['to_bus'])
+    isolated, tripped = {}, {}
+    for b in everything:
+        isolated.setdefault(find_i(b), []).append(b)
+        tripped.setdefault(find_t(b), []).append(b)
     out = []
     for buses in comps.values():
         buses = buses + [t['lv_bus'] for t in site['transformers'] if t['hv_bus'] in set(buses) and terminal(t)
@@ -113,8 +135,6 @@ def zones(site, p, state=None):
         bs = set(buses)
         members = sorted(w['id'] for w in site['switches'] if w['id'] not in plain
                          and (w['from_bus'] in bs) != (w['to_bus'] in bs))
-        if not members:
-            continue
         tx = sorted(t['id'] for t in site['transformers'] if t['hv_bus'] in bs)
         branches = sorted(br['id'] for br in site['branches'] if br['from_bus'] in bs and br['to_bus'] in bs)
         cable = bool(branches) or any(w['id'].startswith(no_ct) for w in site['switches'] if w['from_bus'] in bs)
@@ -129,7 +149,7 @@ def zones(site, p, state=None):
         sections = []
         for part in parts.values():
             ps = set(part)
-            sections.append({'buses': part,
+            sections.append({'buses': part, 'dead': sorted({x for b in part for x in isolated[find_i(b)]}),
                              'tx': sorted(t['id'] for t in site['transformers'] if t['hv_bus'] in ps),
                              'branches': sorted(br['id'] for br in site['branches']
                                                 if br['from_bus'] in ps and br['to_bus'] in ps),
@@ -147,9 +167,17 @@ def zones(site, p, state=None):
                 break
             away.update((id(x), step) for x in new)
         sections.sort(key=lambda x: (set(x['buses']) <= nodes, away.get(id(x), len(sections)), -len(x['buses']), x['buses']))
+        bus_sections = [sorted(level) for level in levels.values() if set(level) <= bs]
+        # (between a breaker and its transformer there is no bus to count beside the zone's own)
+        bus_sections = [x for x in bus_sections if not set(x) <= nodes] or bus_sections[:1]
+        for x in sections:
+            x['bus_sections'] = []
+        for level in bus_sections:
+            next(x for x in sections if set(level) & set(x['buses']))['bus_sections'].append(level)
         out.append({'id': '+'.join(sorted(buses))[:60], 'buses': sorted(buses), 'members': members, 'tx': tx,
                     'branches': branches, 'kind': '87T' if tx and not cable else '87L' if cable else '87B',
-                    'sections': sections})
+                    'sections': sections, 'bus_sections': bus_sections,
+                    'dead': sorted({x for b in buses for x in tripped[find_t(b)]})})
     return sorted(out, key=lambda z: z['buses'])
 
 
@@ -347,9 +375,7 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
         """A zone's rate in parts: what its elements' own rates give, and what is left at the defaults - its bus
         section (unless one of its buses has its own rate), its transformers and its cables' km without one."""
         own_rate = sum(own(x, 'rate') for x in z['buses'] + z['tx'] + z['branches'] if own(x, 'rate') is not None)
-        bus_default = 0 if any(own(b, 'rate') is not None for b in z.get('zone_buses', z['buses'])) else 1
-        if not z.get('has_bus_section', True):
-            bus_default = 0
+        bus_default = sum(1 for level in z['bus_sections'] if all(own(b, 'rate') is None for b in level))
         tx_default = sum(1 for t in z['tx'] if own(t, 'rate') is None)
         km_default = sum(km.get(b, 0.0) for b in z['branches'] if own(b, 'rate') is None)
         return own_rate, bus_default, tx_default, km_default
@@ -400,21 +426,21 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
 
         ref = reference(z, h_rep, z['members'])
         # zone: cut off until restored, the failed section itself until repaired
-        first = loss(opened, z['buses'], h_rest)
-        i_first = net.islands(opened=opened, dead_buses=z['buses'])
-        cold = loss(opened, z['buses'], p['t_cold_h'])
+        first = loss(opened, z['dead'], h_rest)
+        i_first = net.islands(opened=opened, dead_buses=z['dead'])
+        cold = loss(opened, z['dead'], p['t_cold_h'])
         split = len(z['sections']) > 1
         failed = []     # each section's (reference, rate, islands once it is isolated, ties closed)
-        for k, sec in enumerate(z['sections']):
-            sec = {**sec, 'zone_buses': z['buses'], 'has_bus_section': k == 0} if split else z
+        for sec in z['sections']:
+            sec = sec if split else z
             lam_s, h_s = (rate(sec), repair_h(sec)) if split else (lam, h_rep)
             ref_s = reference(sec, h_s, z['members']) if split else ref
             isolating = sec['switches'] if split else []
             detail = f"{z['kind']}, {sec['buses'][0]} isolated by {' '.join(isolating)}" if split else z['kind']
             # its breakers re-close once it is isolated: a switch to a dead bus joins nothing
             open_s = set() if split else opened
-            i_iso = i_first if not split else net.islands(opened=open_s, dead_buses=sec['buses'])
-            i_after = i_iso if not normally_open else _with_ties(net, open_s, sec['buses'], normally_open)
+            i_iso = i_first if not split else net.islands(opened=open_s, dead_buses=sec['dead'])
+            i_after = i_iso if not normally_open else _with_ties(net, open_s, sec['dead'], normally_open)
             after = net.balance(i_after, max(h_s - h_rest, 0.0), storage=False)
             # the repair's rest after a cold restart: its hours fall inside the repair (they were added to it)
             after_cold = net.balance(i_after, max(h_s - p['t_cold_h'], 0.0), storage=False)
@@ -441,9 +467,9 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
         # stuck: breaker failure opens the zone beyond each member until it is isolated and re-closed
         for m in z['members']:
             beyond = {x for y in by_member[m] if y is not z for x in y['members']}
-            hot = extra(loss(opened | beyond, z['buses'], h_rest), first)
-            cold_x = extra(loss(opened | beyond, z['buses'], p['t_cold_h']), cold)
-            i_b = net.islands(opened=opened | beyond, dead_buses=z['buses']) if recipes else None
+            hot = extra(loss(opened | beyond, z['dead'], h_rest), first)
+            cold_x = extra(loss(opened | beyond, z['dead'], p['t_cold_h']), cold)
+            i_b = net.islands(opened=opened | beyond, dead_buses=z['dead']) if recipes else None
             events.append({**ref, 'also': sorted(beyond | {m}), 'class': 'stuck', 'zone': z['id'], 'detail': m,
                            'freq': lam * p_bf(m), 'p_bf_own': own(m, 'p_bf'),
                            'it_mw': hot['it_mw'], 'aux_mw': hot['aux_mw'], 'it_hot': hot['it_mwh'],
@@ -456,14 +482,14 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
         if p['backup_trips_gfl']:
             following = [x for x in net.on if x not in net.forming]
             h_rt = max(0.0, p['t_rt_min'] - p['ups_min']) / 60
-            hot = extra(loss(opened, z['buses'], h_rt, tripped=following, recoverable=p['recoverable_factor']),
-                        loss(opened, z['buses'], h_rt))
-            cold_x = extra(loss(opened, z['buses'], p['t_cold_h'], tripped=following, recoverable=p['recoverable_factor']), cold)
-            aux_rt = extra(loss(opened, z['buses'], p['t_rt_min'] / 60, tripped=following, recoverable=p['recoverable_factor']),
-                           loss(opened, z['buses'], p['t_rt_min'] / 60))
+            hot = extra(loss(opened, z['dead'], h_rt, tripped=following, recoverable=p['recoverable_factor']),
+                        loss(opened, z['dead'], h_rt))
+            cold_x = extra(loss(opened, z['dead'], p['t_cold_h'], tripped=following, recoverable=p['recoverable_factor']), cold)
+            aux_rt = extra(loss(opened, z['dead'], p['t_rt_min'] / 60, tripped=following, recoverable=p['recoverable_factor']),
+                           loss(opened, z['dead'], p['t_rt_min'] / 60))
             rec = {}
             if recipes:
-                i_t = net.islands(opened=opened, dead_buses=z['buses'], tripped=following)
+                i_t = net.islands(opened=opened, dead_buses=z['dead'], tripped=following)
                 rf = {'recoverable': p['recoverable_factor']}
                 h_rt_aux = p['t_rt_min'] / 60
                 rec = {'recipe': _recipe([[(1, i_t, h_rt, 0.0, rf), (-1, i_first, h_rt, 0.0, {})]],
@@ -474,17 +500,17 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
                            'it_hot': hot['it_mwh'], 'it_cold': cold_x['it_mwh'], 'aux': aux_rt['aux_mwh'], **rec})
         # maint: the zone faults while a breaker elsewhere is out for maintenance, until that breaker is back
         h_m = p['maint_restore_h']
-        base_m = loss(opened, z['buses'], h_m) if p['include_maintenance'] else None
+        base_m = loss(opened, z['dead'], h_m) if p['include_maintenance'] else None
         for b in (breakers if p['include_maintenance'] else ()):
             if b in z['members']:
                 continue
-            hot = extra(loss(opened | {b}, z['buses'], h_m), base_m)
-            i_m = net.islands(opened=opened | {b}, dead_buses=z['buses'])
+            hot = extra(loss(opened | {b}, z['dead'], h_m), base_m)
+            i_m = net.islands(opened=opened | {b}, dead_buses=z['dead'])
             if split and h_m > h_rest:
                 # all of the zone until the switching, then what each section's isolation leaves with the breaker out
-                cold_x = extra(loss(opened | {b}, z['buses'], p['t_cold_h']), cold)
+                cold_x = extra(loss(opened | {b}, z['dead'], p['t_cold_h']), cold)
                 for ref_s, lam_s, sec, open_s, i_iso in failed:
-                    i_ms = net.islands(opened=open_s | {b}, dead_buses=sec['buses'])
+                    i_ms = net.islands(opened=open_s | {b}, dead_buses=sec['dead'])
                     terms = [(1, i_m, h_rest, 0.0, {}), (1, i_ms, h_m - h_rest, 0.0, nostore),
                              (-1, i_first, h_rest, 0.0, {}), (-1, i_iso, h_m - h_rest, 0.0, nostore)]
                     got = [(t[0], net.balance(t[1], t[2], storage=t[4].get('storage', True))) for t in terms]
@@ -500,7 +526,7 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
                                        'aux': more['aux_mwh'], **rec})
                 continue
             if hot['it_mwh'] > 1e-9 or hot['aux_mwh'] > 1e-9:
-                cold_x = extra(loss(opened | {b}, z['buses'], p['t_cold_h']), cold)
+                cold_x = extra(loss(opened | {b}, z['dead'], p['t_cold_h']), cold)
                 rec = {}
                 if recipes:
                     rec = {'recipe': _recipe([[(1, i_m, h_m, 0.0, {}), (-1, i_first, h_m, 0.0, {})]],
@@ -518,7 +544,7 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
             if freq <= 0:
                 continue
             r_ov = r_a * r_b / (r_a + r_b)
-            i_both = restored(op_a | op_b, za['buses'] + zb['buses'])
+            i_both = restored(op_a | op_b, za['dead'] + zb['dead'])
             both = net.balance(i_both, r_ov, storage=False)
             alone_a = net.balance(isl_a, r_ov, storage=False)
             alone_b = net.balance(isl_b, r_ov, storage=False)
@@ -1177,13 +1203,13 @@ def compare(designs, params=None, sweep=None, crf=0.08):
 
 
 def unprotected_zones(site, p, state=None):
-    """Notes on the transformers and lines no drawn breaker can clear: their faults are in no event."""
-    held = {b for z in zones(site, p, state) for b in z['buses']}
-    kv = {b['id']: b['v_nom_kv'] for b in site['buses']}
-    out = [e['id'] for e, bus in [(t, t['hv_bus']) for t in site['transformers']] +
-           [(br, br['from_bus']) for br in site['branches']]
-           if kv.get(bus, 0.0) >= p['zone_kv'] and bus not in held and not bus.endswith('_STUB')]
-    return [f"No breaker is drawn that clears a fault on {', '.join(sorted(out))}: not counted."] if out else []
+    """Notes on the transformers and lines no drawn breaker can clear: their faults take out all they are joined to."""
+    bare = {b for z in zones(site, p, state) if not z['members'] for b in z['buses']}
+    out = sorted(e['id'] for e, bus in [(t, t['hv_bus']) for t in site['transformers']] +
+                 [(br, br['from_bus']) for br in site['branches']] if bus in bare)
+    names = ', '.join(out[:20]) + (f' and {len(out) - 20} more' if len(out) > 20 else '')
+    return [f'No breaker is drawn that clears a fault on {names}: '
+            'each is counted as an outage of all it is connected to.'] if out else []
 
 
 def _design_notes(site, p):

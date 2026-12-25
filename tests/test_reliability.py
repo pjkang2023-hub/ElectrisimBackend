@@ -503,3 +503,51 @@ def test_several_switches_and_an_open_tie_agree_with_etap(names, mwh, village_h,
         if isinstance(v, dict) and str(v.get('typ', '')).startswith('Load') and v['userFriendlyName'] != 'Village A':
             v['p_mw'] = 0
     assert total() / 1.5 == pytest.approx(village_h, rel=1e-5)
+
+
+@pytest.mark.parametrize('plain, hv_breaker, mwh, village', [
+    (['CB_A'], False, 19.7895, (0.093, 4.464)),
+    (['CB_A', 'CB_B', 'CB_T1', 'Wind feeder breaker'], True, 19.833333, (0.275, 4.479167)),
+    (['CB_A', 'CB_B', 'CB_T1', 'Wind feeder breaker'], False, 19.833333, (0.275, 4.479167))])
+def test_a_fault_with_no_breaker_of_its_own_trips_the_next_one_upstream(plain, hv_breaker, mwh, village):
+    """Feeder breakers made plain switches: a fault trips the transformer's breaker, the one on its 110 kV side, or with
+    none the whole network, and the switches then isolate it. It was left out. By hand: Village's own 0.093 a year for
+    48 h, and the other 0.182 for the 5 min of switching."""
+    d = _radial(None)
+    of = lambda n: next(v for v in d.values() if isinstance(v, dict) and v.get('userFriendlyName') == n)  # noqa: E731
+    for n in plain:
+        of(n)['type'] = 'LBS'
+    if hv_breaker:
+        d['900'] = {'typ': 'Switch9', 'id': 'h', 'name': 'CB_HV', 'userFriendlyName': 'CB_HV', 'et': 't', 'type': 'CB',
+                    'bus': of('110 kV supply')['name'], 'element': of('Main transformer')['name'], 'closed': 'true',
+                    'in_ka': '0', 'z_ohm': '0'}
+    for v in d.values():
+        if isinstance(v, dict) and str(v.get('typ')).startswith('Bus'):
+            v['rel_failure_rate'] = 0 if v['userFriendlyName'] in ('A2', 'B2', 'LV network A') else 0.001
+    zone = lambda r: [e for e in r['events'] if e['class'] == 'zone' and e['aux'] > 0]  # noqa: E731
+    out = rel.study(d)
+    assert sum(e['freq'] * e['aux'] for e in zone(out)) == pytest.approx(mwh, rel=1e-6)
+    assert bool(out['warnings']) == (len(plain) == 4 and not hv_breaker)
+    for v in d.values():
+        if isinstance(v, dict) and str(v.get('typ', '')).startswith('Load') and v['userFriendlyName'] != 'Village A':
+            v['p_mw'] = 0
+    mine = zone(rel.study(d))
+    assert (sum(e['freq'] for e in mine), sum(e['freq'] * e['aux'] for e in mine) / 1.5) == pytest.approx(village, rel=1e-6)
+
+
+def test_a_stub_between_a_breaker_and_its_transformer_is_no_bus_section():
+    """CB_1 - T1 (110/20) - B, one zone with nothing to clear a fault at 20 kV: the transformer and one bus section."""
+    site, params = _feeder()
+    site['buses'] += [{'id': 'T1.hv', 'v_nom_kv': 110.0}]
+    site['switches'] = [{'id': 'CB_1', 'from_bus': 'G', 'to_bus': 'T1.hv', 'normally_closed': True}]
+    site['transformers'] = [{'id': 'T1', 'hv_bus': 'T1.hv', 'lv_bus': 'A'}]
+    zones = {tuple(z['buses']): z for z in rel.zones(site, dict(rel.DEFAULTS, **params))}
+    assert zones[('A', 'T1.hv')]['members'] == ['CB_1'] and zones[('A', 'T1.hv')]['bus_sections'] == [['A']]
+    assert zones[('B',)]['members'] == []
+
+
+def test_a_large_network_without_breakers_names_twenty_of_its_elements():
+    buses = [{'id': f'B{i:02d}', 'v_nom_kv': 110.0} for i in range(26)]
+    lines = [{'id': f'L{i:02d}', 'from_bus': f'B{i:02d}', 'to_bus': f'B{i + 1:02d}'} for i in range(25)]
+    (note,) = rel.unprotected_zones({'buses': buses, 'branches': lines, 'transformers': [], 'switches': []}, dict(rel.DEFAULTS))
+    assert 'L19 and 5 more: ' in note and 'L20' not in note
