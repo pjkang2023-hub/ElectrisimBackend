@@ -135,9 +135,10 @@ def zones(site, p, state=None):
                                                 if br['from_bus'] in ps and br['to_bus'] in ps),
                              'switches': sorted(w['id'] for w in inside if (w['from_bus'] in ps) != (w['to_bus'] in ps))})
         # the zone's bus section at its default rate is one, however many sections: where its drawn bus nearest a
-        # breaker is (a section with none is a cable between two switches, its ends' nodes alone)
+        # closed breaker is (a section with none is a cable between two switches, its ends' nodes alone)
         nodes = {f"{e['id']}{end}" for e in site['branches'] + site['transformers'] for end in ('.from', '.to', '.hv', '.lv')}
-        at = {b for w in site['switches'] if w['id'] in members for b in (w['from_bus'], w['to_bus'])}
+        at = {b for w in site['switches'] if w['id'] in members and w['id'] in closed
+              for b in (w['from_bus'], w['to_bus'])}
         away = {id(x): 0 for x in sections if at & set(x['buses'])}
         for step in range(1, len(sections)):
             reached = {i for x in sections if id(x) in away for i in x['switches']}
