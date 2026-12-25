@@ -217,6 +217,14 @@ def _site_ids(cells):
     return out
 
 
+def _scaling(cell):
+    """A load's scaling factor, which multiplies its drawn P and Q as in the load flow; 1 where none is entered."""
+    try:
+        return float(cell.get('scaling'))
+    except (TypeError, ValueError):
+        return 1.0
+
+
 def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
     """
     A drawn diagram -> a Site (dict, as mgtwin reads it), in the diagram's normal state: switches as drawn (normally
@@ -283,8 +291,11 @@ def payload_to_site(payload, site_id='DRAWN', s_base_mva=50.0, template=None):
                 site['switches'].append({'id': str(v.get('userFriendlyName') or v.get('name')), 'from_bus': f, 'to_bus': t,
                                          'normally_closed': str(v.get('closed', 'true')).lower() == 'true'})
         elif k == 'Load':
+            # what the load draws: a Site has no scaling factor, and without it the reliability study counted a
+            # load drawn at 0.6 in full
+            scale = _scaling(v)
             site['loads'].append({'id': sid[v['name']], 'bus': bus_id[v['bus']],
-                                  'p_mw': float(v['p_mw']), 'q_mvar': float(v.get('q_mvar') or 0.0),
+                                  'p_mw': float(v['p_mw']) * scale, 'q_mvar': float(v.get('q_mvar') or 0.0) * scale,
                                   'critical': '(critical)' in str(v.get('userFriendlyName'))})
         elif k == 'Generator':
             site['machines'].append({'id': sid[v['name']], 'bus': bus_id[v['bus']],

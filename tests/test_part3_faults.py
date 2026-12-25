@@ -173,6 +173,29 @@ def test_a_line_breaker_is_in_series_with_its_line():
     assert {'id': 'LA1.to', 'v_nom_kv': 20.0} in site['buses']
 
 
+def _reliability(client, quiet, request):
+    key = next(k for k, v in request.items() if 'Parameters' in str(v.get('typ')))
+    request[key] = {'typ': 'ReliabilityElectrisim Parameters', 'user_email': 't@t'}
+    return _post(client, quiet, request)
+
+
+@pytest.mark.parametrize('scaling, factor', [('0.6', 0.6), (0, 0.0), ('1.5', 1.5), ('', 1.0), (None, 1.0)])
+def test_reliability_counts_a_load_at_its_scaling(client, quiet, scaling, factor):
+    """A load drawn at 0.6 was counted in full: the study read p_mw and left the scaling factor out."""
+    scaled, written_out = _payload('reference_radial'), _payload('reference_radial')
+    for request in (scaled, written_out):
+        load = next(v for v in request.values() if v.get('userFriendlyName') == 'Village A')
+        if request is scaled:
+            load['scaling'] = scaling
+        else:
+            load.update(p_mw=str(float(load['p_mw']) * factor), q_mvar=str(float(load['q_mvar']) * factor), scaling='1')
+    (a,), (b,) = ([x for x in payload_to_site(r)['loads'] if x['id'] == 'Village'] for r in (scaled, written_out))
+    assert (a['p_mw'], a['q_mvar']) == pytest.approx((1.5 * factor, b['q_mvar']))
+    got, want = _reliability(client, quiet, scaled), _reliability(client, quiet, written_out)
+    assert got['error'] is False
+    assert got['aux_mwh_yr'] == pytest.approx(want['aux_mwh_yr'], rel=1e-12)
+
+
 def test_radial_reference_zones_and_energy_not_served(client, quiet):
     """
     Each feeder is a zone of its own and the main transformer has one; against an independent enumeration of the
