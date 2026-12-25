@@ -3784,6 +3784,20 @@ def _electrisim_grounding_follow_breakers(net):
         net.bus.at[int(net.trafo.at[i, 'lv_bus']), 'in_service'] = on
 
 
+def _electrisim_ynyn_magnetizing(params):
+    """
+    A YNyn transformer's zero-sequence magnetizing data as pandapower can take it. Its T model divides by the
+    magnetizing impedance and by both shares of the leakage, and a new transformer has 0 for each: every earth
+    fault on a network with one failed ("invalid value encountered in divide") - 18 of the templates. 0 is no
+    magnetizing branch, as the ANSI study reads it, so a very large one; a leakage all on one side is next to all.
+    """
+    if re.sub(r'[^a-z]', '', str(params.get('vector_group') or '').lower()) != 'ynyn':
+        return
+    if not params['mag0_percent'] > 0:
+        params['mag0_percent'] = 1e10
+    params['si0_hv_partial'] = min(max(params['si0_hv_partial'], 1e-6), 1.0 - 1e-6)
+
+
 def _electrisim_fold_neutral_impedance(net, lv_tol_percent=10):
     """
     A transformer's neutral resistor and reactor (rn_ohm / xn_ohm) in pandapower's
@@ -7579,6 +7593,7 @@ def create_other_elements(in_data,net,x, Busbars):
                 transformer_params['mag0_rx'] = mag0_rx
             else:
                 transformer_params['mag0_rx'] = 0.0  # Default zero sequence magnetizing r/x ratio
+            _electrisim_ynyn_magnetizing(transformer_params)
             
             # Add in_service parameter (default to True if not specified)
             if 'in_service' in in_data[x]:
