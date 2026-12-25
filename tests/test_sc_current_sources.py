@@ -103,10 +103,26 @@ def test_async_and_doubly_fed_units_on_one_bus_both_count():
     assert abs((both - y0) - ((a - y0) + (d - y0))) < 1e-6 * abs(both)
 
 
-@pytest.mark.parametrize('kind, flag, expected', [('async', 'false', False), ('async', False, False), ('async', 'true', True), ('async', True, True),
-                                                  ('async_doubly_fed', 'false', False), ('async', None, True), ('current_source', 'false', True),
+@pytest.mark.parametrize('kind, flag, expected', [('async', 'false', False), ('async', False, False), ('async', 'true', False), ('async', True, False),
+                                                  ('async_doubly_fed', 'false', False), ('async', None, False), ('async_doubly_fed', 'true', False), ('current_source', 'false', True),
                                                   ('current_source', 'true', True), (None, 'false', True)])
-def test_the_current_source_flag_as_the_drawing_sends_it(kind, flag, expected):
-    """Text 'false' counted as true. A full converter stays a current source whatever its flag: many drawings carry 'false'."""
+def test_the_type_decides_whatever_the_flag(kind, flag, expected):
+    """An async machine with the flag on was counted twice. A full converter is a current source though many drawings carry 'false'."""
     import pandapower_electrisim as pe
     assert pe._electrisim_sgen_is_current_source({'generator_type': kind, 'current_source': flag}) is expected
+
+
+@pytest.mark.parametrize('flag', ['true', 'false'])
+def test_an_async_machine_in_the_study_is_its_impedance_once(client, quiet, flag):
+    """A 20 kV grid (S_SC, R/X 0.1) and a 5 MVA machine, locked-rotor current 5 x rated, R/X 0.1, at its bus: c Vn / (sqrt3 Z)."""
+    import json
+    from test_iec_neutral_resistor import S_SC, _bus, _grid, _params
+    unit = {'typ': 'Static Generator', 'name': 'wtg', 'id': 'wtg', 'bus': 'b', 'p_mw': '4', 'q_mvar': '0', 'sn_mva': '5', 'scaling': '1',
+            'type': 'wye', 'k': '1.2', 'rx': '0.1', 'generator_type': 'async', 'lrc_pu': '5', 'max_ik_ka': '0', 'kappa': '0',
+            'current_source': flag, 'in_service': 'true'}
+    rows = [{**_params(), 'fault_type': '3ph'}, _bus('b', 20), _grid('b', '3'), unit]
+    with quiet():
+        out = json.loads(client.post('/', json={str(i): r for i, r in enumerate(rows)}).get_data(as_text=True))
+    assert not out.get('error'), out.get('message')
+    want = (S_SC + 1.1 * 5 * 5) / (3 ** 0.5 * 20)            # both at R/X 0.1, so their currents add
+    assert float(out['busbars'][0]['ikss_ka']) == pytest.approx(want, rel=2e-3)

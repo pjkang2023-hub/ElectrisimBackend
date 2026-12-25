@@ -6314,14 +6314,12 @@ def apply_sgen_q_setpoint_from_curve(net, in_data):
 
 def _electrisim_sgen_is_current_source(el):
     """
-    Whether a static generator feeds a fault as a current source (k In). The frontend sends the flag as text, and the
-    text 'false' counted as true: an 'async' machine then gave its own impedance's current and k In besides. A full
-    converter ('current_source') is one by its type, whatever the flag: many drawings carry 'false' there, and without
-    it such a unit would feed the fault nothing at all.
+    Whether a static generator feeds a fault as a current source (k In): its type decides, as in the ANSI study, not
+    its current_source flag. An 'async' or 'async_doubly_fed' machine feeds it through its own impedance, and with the
+    flag on it gave k In besides, twice its current. A full converter ('current_source') is a source whatever the flag:
+    many drawings carry 'false' there, and without it such a unit would feed the fault nothing at all.
     """
-    if str(el.get('generator_type') or 'current_source').strip().lower() not in ('async', 'async_doubly_fed'):
-        return True
-    return str(el.get('current_source')).strip().lower() not in ('false', '0', '0.0', 'no', 'off')
+    return str(el.get('generator_type') or 'current_source').strip().lower() not in ('async', 'async_doubly_fed')
 
 
 def _electrisim_enforce_q_lims_kw(net):
