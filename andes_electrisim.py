@@ -338,8 +338,7 @@ def _shunt_draw(el: Dict[str, Any], typ: str, vn_bus: float) -> Tuple[float, flo
         # The table's row for its step is its whole draw; a step the table does not hold draws nothing.
         p, q = pe._electrisim_shunt_nominals_for_step(rows, step, 0.0, 0.0)
         return p, q, vn
-    bands = pe._electrisim_parse_line_flow_step_table_json(el.get("line_flow_step_table_json"))
-    steps = pe._electrisim_shunt_step_to_pp(step, pe._electrisim_shunt_uses_zero_based(step, rows, bands))
+    steps = pe._electrisim_shunt_step_to_pp(step, False)
     return p * steps, q * steps, vn
 
 

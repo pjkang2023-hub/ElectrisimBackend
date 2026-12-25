@@ -6592,11 +6592,15 @@ def _electrisim_shunt_nominals_for_step(rows, step_val, p_fallback, q_fallback):
         return 0.0, 0.0
 
 
-def _electrisim_shunt_uses_zero_based(electrisim_step, characteristic_rows, lf_bands):
+def _electrisim_shunt_uses_zero_based(electrisim_step, characteristic_rows, lf_bands, use_table=True):
     """
-    Electrisim tap indices are 0..max_step; pandapower uses 1..max_step and treats step=0 as off.
-    When step 0 appears in the diagram payload, shift +1 for pandapower and map back on export.
+    A reactor on its characteristic table (use_table): Electrisim's steps are 0..max_step, and pandapower, whose
+    step 0 is off whatever the table says, takes them one higher; they are mapped back on export. Without the table
+    a reactor draws q_mvar times its step, so its step goes as it is, 0 for off. Shifted, one whose dialog had saved
+    its default step 0 rows, both tables off, drew twice its rating at step 1.
     """
+    if not use_table:
+        return False
     try:
         if int(round(float(electrisim_step))) == 0:
             return True
@@ -6624,7 +6628,7 @@ def _electrisim_shunt_step_to_pp(step_val, zero_based):
         s = 1
     if zero_based:
         return max(1, s + 1)
-    return max(1, s)
+    return max(0, s)
 
 
 def _electrisim_shunt_step_from_pp(step_val, zero_based):
@@ -7770,10 +7774,10 @@ def create_other_elements(in_data,net,x, Busbars):
             raw_char_json = in_data[x].get('shunt_characteristic_table_json')
             characteristic_rows = _electrisim_parse_shunt_characteristic_table_json(raw_char_json)
             lf_rows_preview = _electrisim_parse_line_flow_step_table_json(in_data[x].get('line_flow_step_table_json'))
-            st_raw = safe_float(in_data[x].get('step', 1))
-            step_electrisim = st_raw if st_raw is not None else in_data[x].get('step', 1)
+            step_electrisim = safe_float(in_data[x].get('step'), 1.0)      # blank: one step, not off
             max_step_electrisim = safe_float(in_data[x].get('max_step', 1)) or 1
-            zero_based_steps = _electrisim_shunt_uses_zero_based(step_electrisim, characteristic_rows, lf_rows_preview)
+            zero_based_steps = _electrisim_shunt_uses_zero_based(
+                step_electrisim, characteristic_rows, lf_rows_preview, bool(use_characteristic and characteristic_rows))
             id_characteristic_table = None
             step_dependency_table = False
             if use_characteristic and characteristic_rows:

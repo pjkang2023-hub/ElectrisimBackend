@@ -986,8 +986,10 @@ def _opendss_parse_shunt_characteristic_rows(raw_json):
     return sorted(by_step.values(), key=lambda r: r['step'])
 
 
-def _opendss_shunt_uses_zero_based(electrisim_step, characteristic_rows, line_flow_bands=None):
+def _opendss_shunt_uses_zero_based(electrisim_step, characteristic_rows, line_flow_bands=None, use_table=True):
     """Mirrors pandapower's _electrisim_shunt_uses_zero_based so both solvers pick the same step."""
+    if not use_table:
+        return False
     try:
         if int(round(float(electrisim_step))) == 0:
             return True
@@ -1015,7 +1017,7 @@ def _opendss_shunt_step_to_pp(step_val, zero_based):
         s = 1
     if zero_based:
         return max(1, s + 1)
-    return max(1, s)
+    return max(0, s)
 
 
 def _opendss_shunt_max_step_to_pp(max_step, zero_based):
@@ -1143,8 +1145,9 @@ def _opendss_apply_discrete_shunt_control(dss_mod, execute_dss_command, BusbarsD
                 increment = 1
             step = int(spec.get('step', 1))
             max_step = int(spec.get('max_step', 1) or 1)
-            min_step = 1
-            p_now, q_now = _opendss_shunt_pq_at_pp_step(spec, step)
+            on_table = bool(spec.get('use_characteristic'))
+            min_step = 1 if on_table else 0      # without its table, step 0 is off, as in pandapower
+            q_now = _opendss_shunt_pq_at_pp_step(spec, step)[1] if on_table else spec.get('q_fallback', 0.0)
             q_sign = 1.0 if q_now >= 0 else -1.0
             if vm > vm_set + tol:
                 new_step = step + increment if q_sign >= 0 else step - increment
@@ -4093,7 +4096,7 @@ def create_shunt_reactor_element(dss, element_data, element_name, element_id, Bu
         step_electrisim = _opendss_float(element_data.get('step', 1), 1.0)
         max_step_electrisim = _opendss_float(element_data.get('max_step', 1), 1.0)
         zero_based = _opendss_shunt_uses_zero_based(
-            step_electrisim, characteristic_rows, line_flow_bands)
+            step_electrisim, characteristic_rows, line_flow_bands, use_characteristic)
         step_pp = _opendss_shunt_step_to_pp(step_electrisim, zero_based)
         max_step_pp = _opendss_shunt_max_step_to_pp(max_step_electrisim, zero_based)
         if use_characteristic:
@@ -4102,6 +4105,11 @@ def create_shunt_reactor_element(dss, element_data, element_name, element_id, Bu
         else:
             p_mw = p_fallback * float(step_pp)
             q_mvar = q_fallback * float(step_pp)
+
+        # At step 0: created at one step, then disabled, so that a control can switch it on and the results show it at 0.
+        starts_off = not use_characteristic and step_pp == 0 and abs(q_fallback) >= 1e-3
+        if starts_off:
+            p_mw, q_mvar = p_fallback, q_fallback
 
         q_kvar = q_mvar * 1000.0
 
@@ -4147,7 +4155,7 @@ def create_shunt_reactor_element(dss, element_data, element_name, element_id, Bu
             elif in_service in [0, None]:
                 is_in_service = False
             
-            if not is_in_service:
+            if not is_in_service or starts_off:
                 cmd = f'{dss_class}.{reactor_name}.enabled=no'
                 print(f"[OpenDSS] {cmd}")
                 dss.Text.Command(cmd)
@@ -6985,9 +6993,11 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                 # value is OpenDSS element name (ShuntReactor_xxx for Reactor element)
                 dss_elem_name = value
                 try:
-                    # Shunt reactors are modeled as Reactor element; try Reactor first, then legacy Generator
+                    # A Reactor, or a Capacitor where its q_mvar is negative: under the wrong class, whichever element
+                    # was active before was reported as this one. Then legacy Generator.
+                    dss_class = (_opendss_shunt_meta.get(key) or {}).get('dss_class', 'Reactor')
                     try:
-                        dss.Circuit.SetActiveElement(f"Reactor.{dss_elem_name}")
+                        dss.Circuit.SetActiveElement(f"{dss_class}.{dss_elem_name}")
                     except Exception:
                         try:
                             dss.Circuit.SetActiveElement(f"Reactor.{dss_elem_name.lower()}")
