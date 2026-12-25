@@ -2,7 +2,10 @@
 Reliability of an islanded network by analytical contingency enumeration, from its mgtwin Site.
 
 The network is cut into protection zones by its breakers (each connected set of buses at or above zone_kv, joined
-by branches and by switches that carry no CT, a transformer's LV terminal up to its own LV breaker with it). Each zone fails at the
+by branches and by closed switches that clear no fault - load, load-break and disconnecting ones - a transformer's LV
+terminal up to its own LV breaker with it). Those switches divide a zone into sections: a fault anywhere in it trips all
+of it, and after restore_min the failed section alone is isolated for its repair, the rest supplied again where it still
+has a path to a source. Each zone fails at the
 sum of its elements' rates - its bus section, its transformers (each with its tap), its cables per km - and every
 zone fault is followed through its clearing:
 
@@ -44,6 +47,8 @@ DEFAULTS = {
     'p_forming_mw': None, 'p_following_mw': None, 'voll_it': 50000.0, 'voll_aux': 500.0,
     'it_loads': None, 'transfer_groups': (), 'cable_km': None, 'grid_buses': (), 'include_maintenance': True,
     'include_second_order': True, 'p_fc': 0.005,
+    # switches that isolate but clear no fault, by their Site id (a drawing's LS, LBS and DS); so do the no_ct_prefixes
+    'plain_switches': (),
     # per element, by its Site id: {'rate': per year for the whole element, 'repair_h': h, 'p_bf': per demand}
     'element_data': None,
 }
@@ -64,17 +69,33 @@ def _uf(items):
     return find, join
 
 
-def zones(site, p):
-    """The protection zones: [{'id', 'buses', 'kind' 87T|87L|87B, 'members' (breakers), 'tx', 'branches'}]."""
+def _plain(site, p):
+    """The ids of the switches that clear no fault: they join a zone when closed, and never bound one."""
+    no_ct = tuple(p['no_ct_prefixes'])
+    named = set(p.get('plain_switches') or ())
+    return {w['id'] for w in site['switches'] if w['id'].startswith(no_ct) or w['id'] in named}
+
+
+def _closed(site, state=None):
+    """The ids of the switches closed in an operating state (none given: as drawn)."""
+    state = state or {}
+    return {w['id'] for w in site['switches'] if w.get('normally_closed', True)} - set(state.get('open_switches') or []) \
+        | set(state.get('closed_switches') or [])
+
+
+def zones(site, p, state=None):
+    """The protection zones: [{'id', 'buses', 'kind' 87T|87L|87B, 'members' (breakers), 'tx', 'branches', 'sections'}] -
+    sections as the closed plain switches divide it: [{'buses', 'tx', 'branches', 'switches' (those that isolate it)}]."""
     kv = {b['id']: b['v_nom_kv'] for b in site['buses']}
     mv = {b for b, v in kv.items() if v >= p['zone_kv'] and not b.endswith('_STUB')}
     find, join = _uf(mv)
     no_ct = tuple(p['no_ct_prefixes'])
+    plain, closed = _plain(site, p), _closed(site, state)
+    inside = [w for w in site['switches'] if w['id'] in plain and w['id'] in closed]
     for br in site['branches']:
         join(br['from_bus'], br['to_bus'])
-    for w in site['switches']:
-        if w['id'].startswith(no_ct):
-            join(w['from_bus'], w['to_bus'])
+    for w in inside:
+        join(w['from_bus'], w['to_bus'])
     # A transformer with a breaker at its LV winding reaches to that breaker: its LV terminal (<transformer>.lv in a
     # drawn network) is in its HV side's zone. Its zone, with no other breaker, was dropped and it never failed.
     def terminal(t):
@@ -90,15 +111,35 @@ def zones(site, p):
         buses = buses + [t['lv_bus'] for t in site['transformers'] if t['hv_bus'] in set(buses) and terminal(t)
                          and t['lv_bus'] not in buses]
         bs = set(buses)
-        members = sorted(w['id'] for w in site['switches'] if not w['id'].startswith(no_ct)
+        members = sorted(w['id'] for w in site['switches'] if w['id'] not in plain
                          and (w['from_bus'] in bs) != (w['to_bus'] in bs))
         if not members:
             continue
         tx = sorted(t['id'] for t in site['transformers'] if t['hv_bus'] in bs)
         branches = sorted(br['id'] for br in site['branches'] if br['from_bus'] in bs and br['to_bus'] in bs)
         cable = bool(branches) or any(w['id'].startswith(no_ct) for w in site['switches'] if w['from_bus'] in bs)
+        find_s, join_s = _uf(buses)
+        for br in site['branches']:
+            join_s(br['from_bus'], br['to_bus'])
+        for t in site['transformers']:
+            join_s(t['hv_bus'], t['lv_bus'])
+        parts = {}
+        for b in sorted(buses):
+            parts.setdefault(find_s(b), []).append(b)
+        sections = []
+        for part in parts.values():
+            ps = set(part)
+            sections.append({'buses': part,
+                             'tx': sorted(t['id'] for t in site['transformers'] if t['hv_bus'] in ps),
+                             'branches': sorted(br['id'] for br in site['branches']
+                                                if br['from_bus'] in ps and br['to_bus'] in ps),
+                             'switches': sorted(w['id'] for w in inside if (w['from_bus'] in ps) != (w['to_bus'] in ps))})
+        # the zone's bus section at its default rate is one, however many sections: at a breaker, the largest there
+        at = {b for w in site['switches'] if w['id'] in members for b in (w['from_bus'], w['to_bus'])}
+        sections.sort(key=lambda x: (not at & set(x['buses']), -len(x['buses']), x['buses']))
         out.append({'id': '+'.join(sorted(buses))[:60], 'buses': sorted(buses), 'members': members, 'tx': tx,
-                    'branches': branches, 'kind': '87T' if tx and not cable else '87L' if cable else '87B'})
+                    'branches': branches, 'kind': '87T' if tx and not cable else '87L' if cable else '87B',
+                    'sections': sections})
     return sorted(out, key=lambda z: z['buses'])
 
 
@@ -271,13 +312,14 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
     Every event: {'class', 'zone', 'detail', 'freq', 'it_hot', 'it_cold', 'aux', 'it_mw', 'aux_mw'} - its IT
     energy not served with the sources returning hot and if they cold-restart, its auxiliary energy, and the gap
     it opens. A zone fault: what the clearing cuts off is restored after restore_min (normally-open ties closed,
-    load-break switches re-closed around the faulted zone), the zone itself after its repair (t_rep_h). A stuck
+    and in a zone divided by plain switches everything but the failed section: one event for each section), what
+    failed after its repair (t_rep_h). A stuck
     breaker or a maintenance overlap counts only what it adds to its zone fault, until restored.
     """
     p = dict(DEFAULTS, **(params or {}))
     state = next(i for i in site['islands'] if i['id'] == state_id)
     net = Network(site, state, p)
-    zs = zones(site, p)
+    zs = zones(site, p, state)
     km = p['cable_km'] or {}
     breakers = sorted({m for z in zs for m in z['members']})
     normally_open = {w['id'] for w in site['switches'] if not w.get('normally_closed', True)} - net.closed0
@@ -295,7 +337,9 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
         """A zone's rate in parts: what its elements' own rates give, and what is left at the defaults - its bus
         section (unless one of its buses has its own rate), its transformers and its cables' km without one."""
         own_rate = sum(own(x, 'rate') for x in z['buses'] + z['tx'] + z['branches'] if own(x, 'rate') is not None)
-        bus_default = 0 if any(own(b, 'rate') is not None for b in z['buses']) else 1
+        bus_default = 0 if any(own(b, 'rate') is not None for b in z.get('zone_buses', z['buses'])) else 1
+        if not z.get('has_bus_section', True):
+            bus_default = 0
         tx_default = sum(1 for t in z['tx'] if own(t, 'rate') is None)
         km_default = sum(km.get(b, 0.0) for b in z['branches'] if own(b, 'rate') is None)
         return own_rate, bus_default, tx_default, km_default
@@ -324,7 +368,7 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
         return net.islands(opened=opened, dead_buses=dead) if not normally_open else \
             _with_ties(net, opened, dead, normally_open)
 
-    outage = []  # per zone: (zone, rate, repair, its breakers, its restored islands)
+    outage = []  # per section: (section, rate, repair, what is open around it, its restored islands, zone)
     recipes = p.get('_recipes')
     p['_net'] = net
     nostore = {'storage': False}
@@ -338,38 +382,52 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
         h_rep = repair_h(z)
         opened = set(z['members'])
         # what the drawing highlights and what the workbook rebuilds the rate from
-        own_rate, bus_d, tx_d, km_d = parts(z)
-        ref = {'buses': z['buses'], 'breakers': z['members'], 'n_tx': len(z['tx']),
-               'cable_km': round(sum(km.get(b, 0.0) for b in z['branches']), 4), 'repair_h': h_rep,
-               'own_rate': own_rate, 'bus_default': bus_d, 'tx_default': tx_d, 'km_default': round(km_d, 4)}
-        # zone: cut off until restored, the zone itself until repaired
+        def reference(x, repair, breakers):
+            own_rate, bus_d, tx_d, km_d = parts(x)
+            return {'buses': x['buses'], 'breakers': breakers, 'n_tx': len(x['tx']),
+                    'cable_km': round(sum(km.get(b, 0.0) for b in x['branches']), 4), 'repair_h': repair,
+                    'own_rate': own_rate, 'bus_default': bus_d, 'tx_default': tx_d, 'km_default': round(km_d, 4)}
+
+        ref = reference(z, h_rep, z['members'])
+        # zone: cut off until restored, the failed section itself until repaired
         first = loss(opened, z['buses'], h_rest)
         i_first = net.islands(opened=opened, dead_buses=z['buses'])
-        i_after = i_first if not normally_open else _with_ties(net, opened, z['buses'], normally_open)
-        after = net.balance(i_after, max(h_rep - h_rest, 0.0), storage=False)
         cold = loss(opened, z['buses'], p['t_cold_h'])
-        # the repair's rest after a cold restart: its hours fall inside the repair (they were added to it)
-        after_cold = net.balance(i_after, max(h_rep - p['t_cold_h'], 0.0), storage=False)
-        t_first, t_after = (1, i_first, h_rest, 0.0, {}), (1, i_after, -h_rest, h_rep, nostore)
-        t_cold = (1, i_first, p['t_cold_h'], 0.0, {})
-        t_after_cold = (1, i_after, -p['t_cold_h'], h_rep, nostore)
-        events.append({**ref, 'also': [], 'class': 'zone', 'zone': z['id'], 'detail': z['kind'], 'freq': lam,
-                       'it_mw': first['it_mw'], 'aux_mw': first['aux_mw'], 'it_hot': first['it_mwh'] + after['it_mwh'],
-                       'it_cold': cold['it_mwh'] + after_cold['it_mwh'], 'aux': first['aux_mwh'] + after['aux_mwh'],
-                       **({'recipe': _recipe([[t_first], [t_after]], [[t_cold], [t_after_cold]])} if recipes else {})})
-        if p['include_second_order']:
-            outage.append((z, lam, h_rep, opened, i_after))
-            # close: the tie fails to close - what was cut off stays out to the repair, not just to the restoration
-            if normally_open and h_rep > h_rest:
-                stuck_open = extra(net.balance(net.islands(opened=opened, dead_buses=z['buses']), h_rep - h_rest,
-                                               storage=False), after)
-                if stuck_open['it_mwh'] > 1e-9 or stuck_open['aux_mwh'] > 1e-9:
-                    g = [[(1, i_first, -h_rest, h_rep, nostore), (-1, i_after, -h_rest, h_rep, nostore)]]
-                    events.append({**ref, 'also': sorted(normally_open), 'class': 'close', 'zone': z['id'],
-                                   'detail': 'tie fails to close', 'freq': lam * p['p_fc'],
-                                   'it_mw': stuck_open['it_mw'], 'aux_mw': stuck_open['aux_mw'],
-                                   'it_hot': stuck_open['it_mwh'], 'it_cold': stuck_open['it_mwh'],
-                                   'aux': stuck_open['aux_mwh'], **({'recipe': _recipe(g, g)} if recipes else {})})
+        split = len(z['sections']) > 1
+        failed = []     # each section's (reference, rate, islands once it is isolated, ties closed)
+        for k, sec in enumerate(z['sections']):
+            sec = {**sec, 'zone_buses': z['buses'], 'has_bus_section': k == 0} if split else z
+            lam_s, h_s = (rate(sec), repair_h(sec)) if split else (lam, h_rep)
+            ref_s = reference(sec, h_s, z['members']) if split else ref
+            isolating = sec['switches'] if split else []
+            detail = f"{z['kind']}, {sec['buses'][0]} isolated by {' '.join(isolating)}" if split else z['kind']
+            # its breakers re-close once it is isolated: a switch to a dead bus joins nothing
+            open_s = set() if split else opened
+            i_iso = i_first if not split else net.islands(opened=open_s, dead_buses=sec['buses'])
+            i_after = i_iso if not normally_open else _with_ties(net, open_s, sec['buses'], normally_open)
+            after = net.balance(i_after, max(h_s - h_rest, 0.0), storage=False)
+            # the repair's rest after a cold restart: its hours fall inside the repair (they were added to it)
+            after_cold = net.balance(i_after, max(h_s - p['t_cold_h'], 0.0), storage=False)
+            t_first, t_after = (1, i_first, h_rest, 0.0, {}), (1, i_after, -h_rest, h_s, nostore)
+            t_cold = (1, i_first, p['t_cold_h'], 0.0, {})
+            t_after_cold = (1, i_after, -p['t_cold_h'], h_s, nostore)
+            events.append({**ref_s, 'also': isolating, 'class': 'zone', 'zone': z['id'], 'detail': detail, 'freq': lam_s,
+                           'it_mw': first['it_mw'], 'aux_mw': first['aux_mw'], 'it_hot': first['it_mwh'] + after['it_mwh'],
+                           'it_cold': cold['it_mwh'] + after_cold['it_mwh'], 'aux': first['aux_mwh'] + after['aux_mwh'],
+                           **({'recipe': _recipe([[t_first], [t_after]], [[t_cold], [t_after_cold]])} if recipes else {})})
+            failed.append((ref_s, lam_s, sec, open_s, i_iso))
+            if p['include_second_order']:
+                outage.append((sec, lam_s, h_s, open_s, i_after, z))
+                # close: the tie fails to close - what was cut off stays out to the repair, not just to the restoration
+                if normally_open and h_s > h_rest:
+                    stuck_open = extra(net.balance(i_iso, h_s - h_rest, storage=False), after)
+                    if stuck_open['it_mwh'] > 1e-9 or stuck_open['aux_mwh'] > 1e-9:
+                        g = [[(1, i_iso, -h_rest, h_s, nostore), (-1, i_after, -h_rest, h_s, nostore)]]
+                        events.append({**ref_s, 'also': sorted(normally_open), 'class': 'close', 'zone': z['id'],
+                                       'detail': 'tie fails to close', 'freq': lam_s * p['p_fc'],
+                                       'it_mw': stuck_open['it_mw'], 'aux_mw': stuck_open['aux_mw'],
+                                       'it_hot': stuck_open['it_mwh'], 'it_cold': stuck_open['it_mwh'],
+                                       'aux': stuck_open['aux_mwh'], **({'recipe': _recipe(g, g)} if recipes else {})})
         # stuck: breaker failure opens the zone beyond each member until it is isolated and re-closed
         for m in z['members']:
             beyond = {x for y in by_member[m] if y is not z for x in y['members']}
@@ -411,11 +469,30 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
             if b in z['members']:
                 continue
             hot = extra(loss(opened | {b}, z['buses'], h_m), base_m)
+            i_m = net.islands(opened=opened | {b}, dead_buses=z['buses'])
+            if split and h_m > h_rest:
+                # all of the zone until the switching, then what each section's isolation leaves with the breaker out
+                cold_x = extra(loss(opened | {b}, z['buses'], p['t_cold_h']), cold)
+                for ref_s, lam_s, sec, open_s, i_iso in failed:
+                    i_ms = net.islands(opened=open_s | {b}, dead_buses=sec['buses'])
+                    terms = [(1, i_m, h_rest, 0.0, {}), (1, i_ms, h_m - h_rest, 0.0, nostore),
+                             (-1, i_first, h_rest, 0.0, {}), (-1, i_iso, h_m - h_rest, 0.0, nostore)]
+                    got = [(t[0], net.balance(t[1], t[2], storage=t[4].get('storage', True))) for t in terms]
+                    more = {k: max(0.0, sum(sign * x[k] for sign, x in got)) for k in first}
+                    for k in ('it_mw', 'aux_mw'):       # a gap, not an energy: the larger of the two periods'
+                        more[k] = max(0.0, got[0][1][k] - got[2][1][k], got[1][1][k] - got[3][1][k])
+                    if more['it_mwh'] > 1e-9 or more['aux_mwh'] > 1e-9:
+                        rec = {'recipe': _recipe([terms], [[(1, i_m, p['t_cold_h'], 0.0, {}),
+                                                            (-1, i_first, p['t_cold_h'], 0.0, {})]])} if recipes else {}
+                        events.append({**ref_s, 'also': [b], 'class': 'maint', 'zone': z['id'], 'detail': b,
+                                       'freq': lam_s * p['t_maint_h'] / 8760, 'it_mw': more['it_mw'],
+                                       'aux_mw': more['aux_mw'], 'it_hot': more['it_mwh'], 'it_cold': cold_x['it_mwh'],
+                                       'aux': more['aux_mwh'], **rec})
+                continue
             if hot['it_mwh'] > 1e-9 or hot['aux_mwh'] > 1e-9:
                 cold_x = extra(loss(opened | {b}, z['buses'], p['t_cold_h']), cold)
                 rec = {}
                 if recipes:
-                    i_m = net.islands(opened=opened | {b}, dead_buses=z['buses'])
                     rec = {'recipe': _recipe([[(1, i_m, h_m, 0.0, {}), (-1, i_first, h_m, 0.0, {})]],
                                              [[(1, i_m, p['t_cold_h'], 0.0, {}), (-1, i_first, p['t_cold_h'], 0.0, {})]])}
                 events.append({**ref, 'also': [b], 'class': 'maint', 'zone': z['id'], 'detail': b,
@@ -425,8 +502,8 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
     # overlap: a second zone faults while the first is under repair; both out for the mean overlap, counted for
     # what the two together lose beyond what each loses alone (the first-order events count those)
     for a in range(len(outage)):
-        za, lam_a, r_a, op_a, isl_a = outage[a]
-        for zb, lam_b, r_b, op_b, isl_b in outage[a + 1:]:
+        za, lam_a, r_a, op_a, isl_a, zone_a = outage[a]
+        for zb, lam_b, r_b, op_b, isl_b, zone_b in outage[a + 1:]:
             freq = lam_a * lam_b * (r_a + r_b) / 8760
             if freq <= 0:
                 continue
@@ -439,11 +516,11 @@ def enumerate_events(site, params=None, state_id='NORMAL'):
             if add['it_mwh'] <= 1e-9 and add['aux_mwh'] <= 1e-9:
                 continue
             own_rate, bus_d, tx_d, km_d = parts(za)
-            events.append({'buses': za['buses'] + zb['buses'], 'breakers': za['members'], 'also': zb['members'],
+            events.append({'buses': za['buses'] + zb['buses'], 'breakers': zone_a['members'], 'also': zone_b['members'],
                            'n_tx': len(za['tx']), 'cable_km': round(sum(km.get(b, 0.0) for b in za['branches']), 4),
                            'repair_h': r_a, 'own_rate': own_rate, 'bus_default': bus_d, 'tx_default': tx_d,
                            'km_default': round(km_d, 4), 'other_rate': lam_b, 'other_repair_h': r_b,
-                           'class': 'overlap', 'zone': za['id'], 'detail': zb['id'], 'freq': freq,
+                           'class': 'overlap', 'zone': zone_a['id'], 'detail': zone_b['id'], 'freq': freq,
                            'it_mw': add['it_mw'], 'aux_mw': add['aux_mw'], 'it_hot': add['it_mwh'],
                            'it_cold': add['it_mwh'], 'aux': add['aux_mwh'],
                            **({'recipe': _recipe(*[[[(1, i_both, 0.0, r_ov, nostore), (-1, isl_a, 0.0, r_ov, nostore),
@@ -1089,9 +1166,9 @@ def compare(designs, params=None, sweep=None, crf=0.08):
     return out
 
 
-def unprotected_zones(site, p):
+def unprotected_zones(site, p, state=None):
     """Notes on the transformers and lines no drawn breaker can clear: their faults are in no event."""
-    held = {b for z in zones(site, p) for b in z['buses']}
+    held = {b for z in zones(site, p, state) for b in z['buses']}
     kv = {b['id']: b['v_nom_kv'] for b in site['buses']}
     out = [e['id'] for e, bus in [(t, t['hv_bus']) for t in site['transformers']] +
            [(br, br['from_bus']) for br in site['branches']]
@@ -1133,7 +1210,10 @@ def _drawn(payload, template=None, state_id=None):
     name = lambda v: str(v.get('userFriendlyName') or v.get('name'))  # noqa: E731 - the Site's own naming
     bus_id = {v['name']: name(v) for v in cells if _kind(v) == 'Bus'}
     drawn = {'cable_km': {name(v): float(v.get('length_km') or 0) for v in cells if _kind(v) == 'Line'},
-             'grid_buses': [bus_id[v['bus']] for v in cells if _kind(v) == 'External Grid' and v.get('bus') in bus_id]}
+             'grid_buses': [bus_id[v['bus']] for v in cells if _kind(v) == 'External Grid' and v.get('bus') in bus_id],
+             # every switch counted as a breaker, which clears its own side of a fault; a blank or unknown type still does
+             'plain_switches': sorted({name(v) for v in cells if _kind(v) == 'Switch'
+                                       and str(v.get('type') or '').strip().upper() in ('LS', 'LBS', 'DS')})}
     data = {}
     for v in cells:
         if _kind(v) not in ('Bus', 'Switch', 'Transformer', 'Line'):
@@ -1174,9 +1254,10 @@ def study(payload, params=None, template=None, state_id=None, designs=None, swee
         e['cells'] = sorted({cell_of[x] for x in e['buses'] + e['breakers'] + e['also'] if cell_of.get(x)})
         e['also_cells'] = sorted({cell_of[x] for x in e['also'] if cell_of.get(x)})
     result['state'] = state
-    result['warnings'] = unprotected_zones(site, dict(DEFAULTS, **drawn, **params))
+    result['warnings'] = unprotected_zones(site, dict(DEFAULTS, **drawn, **params),
+                                           next(i for i in site['islands'] if i['id'] == state))
     if designs or (sweep and sweep.get('param')):
-        user = {k: v for k, v in params.items() if k not in ('cable_km', 'grid_buses', 'element_data')}
+        user = {k: v for k, v in params.items() if k not in ('cable_km', 'grid_buses', 'plain_switches', 'element_data')}
         entries = [{'name': title, 'site': site, 'state': state, 'capex_meur': capex_meur, 'params': drawn}]
         for i, d in enumerate(designs or []):
             s, st, dr, _, _ = _drawn(d['payload'])
