@@ -12906,7 +12906,9 @@ def _contingency_gens_beyond_limits(net):
         for col, sign in (('max_q_mvar', 1.0), ('min_q_mvar', -1.0)):
             limit = float(net.gen.at[i, col]) if col in net.gen.columns and pd.notna(net.gen.at[i, col]) else np.inf * sign
             if sign * (q - limit) > 1e-3:
-                out.append((sign * (q - limit), _contingency_friendly_name(net, net.gen.at[i, 'name']), q, limit))
+                bus = _contingency_friendly_name(net, net.bus.at[net.gen.at[i, 'bus'], 'name'])
+                name = _contingency_friendly_name(net, net.gen.at[i, 'name'])
+                out.append((sign * (q - limit), f'{name} at bus {bus}', q, limit))
     return [row[1:] for row in sorted(out, key=lambda row: -row[0])]
 
 

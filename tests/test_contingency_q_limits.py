@@ -52,7 +52,7 @@ def test_a_base_case_beyond_its_limits_runs_without_them_and_says_so():
     assert result['summary']['q_limits_enforced'] is False
     assert len(result['contingency_results']) == 2
     note, = [w for w in result['warnings'] if 'reactive limits' in w]
-    assert '1 generator is outside: G (' in note and 'limit 5)' in note
+    assert '1 generator is outside: G at bus B1 (' in note and 'limit 5)' in note
 
 
 def test_limits_the_generators_can_keep_are_enforced_without_a_warning():
