@@ -11980,43 +11980,49 @@ _SC_1PH_TRAFO3W_GROUPS = (
 LINE_Z0_PLACEHOLDER_OHM_PER_KM = 0.1
 
 
-def _electrisim_line_z0_placeholder_message(net):
+def line_z0_placeholder_note(rows, missing_value):
     """
     The lines an earth fault takes with no zero-sequence data of their own - r0 and x0 both still the new line's
     0.1 ohm/km, or none sent - in one line, or None. 46 of the 51 templates with lines have it on every line,
     mostly below the line's own positive sequence, where a real line's is some three times it: their earth-fault
-    currents came out too high, and nothing said so.
+    currents came out too high, and nothing said so. rows: (label, r, x, r0, x0, nothing entered) of each line in
+    service, per km; missing_value: what the study takes where nothing is entered.
     """
-    lines = net.line[net.line['in_service'].astype(bool)]
-    lines = lines[[not _electrisim_is_aux(net.line, i) and not _electrisim_is_hidden(net.line, i) for i in lines.index]]
-    if not len(lines) or not {'r0_ohm_per_km', 'x0_ohm_per_km'} <= set(lines.columns):
+    at_start = [math.isclose(r0, LINE_Z0_PLACEHOLDER_OHM_PER_KM, rel_tol=1e-9)
+                and math.isclose(x0, LINE_Z0_PLACEHOLDER_OHM_PER_KM, rel_tol=1e-9) for _, _, _, r0, x0, _ in rows]
+    bare = [row for row, start in zip(rows, at_start) if start or row[5]]
+    if not bare:
         return None
-    r0, x0 = lines['r0_ohm_per_km'].astype(float), lines['x0_ohm_per_km'].astype(float)
-    unset = lines['name'].isin(getattr(net, 'electrisim_lines_without_z0', None) or ())
-    bare = lines[(np.isclose(r0, LINE_Z0_PLACEHOLDER_OHM_PER_KM, rtol=1e-9, atol=0)
-                  & np.isclose(x0, LINE_Z0_PLACEHOLDER_OHM_PER_KM, rtol=1e-9, atol=0)) | unset]
-    if not len(bare):
-        return None
-    names = getattr(net, 'user_friendly_names', None) or {}
-    if len(bare) == len(lines) and len(lines) > 1:
-        which = f"All {len(lines)} lines have"
+    if len(bare) == len(rows) and len(rows) > 1:
+        which = f"All {len(rows)} lines have"
     else:
-        labels = [str(names.get(n, n)) for n in bare['name'].iloc[:5]]
-        more = len(bare) - len(labels)
-        which = (f"{len(bare)} of {len(lines)} lines {'has' if len(bare) == 1 else 'have'}"
-                 f" ({', '.join(labels)}{f' and {more} more' if more else ''})")
-    below = int((np.hypot(r0, x0) < np.hypot(lines['r_ohm_per_km'].astype(float),
-                                             lines['x_ohm_per_km'].astype(float)))[bare.index].sum())
+        more = len(bare) - 5
+        which = (f"{len(bare)} of {len(rows)} lines {'has' if len(bare) == 1 else 'have'}"
+                 f" ({', '.join(row[0] for row in bare[:5])}{f' and {more} more' if more > 0 else ''})")
+    below = sum(math.hypot(r0, x0) < math.hypot(r, x) for _, r, x, r0, x0, unset in bare if not unset)
     effect = ("so the earth-fault currents are probably too high" if 2 * below > len(bare)
               else "so the earth-fault currents may be wrong")
-    missing = int(unset[bare.index].sum())
+    missing = sum(row[5] for row in bare)
     value = [] if missing == len(bare) else [
         f"the value a new line starts with (r0 = x0 = {LINE_Z0_PLACEHOLDER_OHM_PER_KM:g} ohm/km)"]
     if missing:
-        value.append("1 ohm/km taken where nothing is entered")
+        value.append(f"{missing_value} taken where nothing is entered")
     return (f"{which} no zero-sequence data of {'its' if len(bare) == 1 else 'their'} own, only "
             f"{' or '.join(value)}, {effect}. Enter r0_ohm_per_km and "
             "x0_ohm_per_km from the line's or cable's data; a line's are often about three times its r and x.")
+
+
+def _electrisim_line_z0_placeholder_message(net):
+    """line_z0_placeholder_note of the network's lines in service."""
+    if not {'r0_ohm_per_km', 'x0_ohm_per_km'} <= set(net.line.columns):
+        return None
+    names = getattr(net, 'user_friendly_names', None) or {}
+    unset = set(getattr(net, 'electrisim_lines_without_z0', None) or ())
+    cols = ('r_ohm_per_km', 'x_ohm_per_km', 'r0_ohm_per_km', 'x0_ohm_per_km')
+    return line_z0_placeholder_note(
+        [(str(names.get(n, n)), *(float(net.line.at[i, c]) for c in cols), n in unset)
+         for i, n, on in zip(net.line.index, net.line['name'], net.line['in_service'].astype(bool))
+         if on and not _electrisim_is_aux(net.line, i) and not _electrisim_is_hidden(net.line, i)], '1 ohm/km')
 
 
 def _sc_missing_zero_sequence_data(net):
