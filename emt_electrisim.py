@@ -124,6 +124,7 @@ class _EmtBuilder:
                         ac.load_rows[str(key)] = r
         ac.event_loads = {ev['element'] for ev in self.timed}
         ac.event_switches = {ev['element'] for ev in self.timed if ev['action'] in ('trip', 'close')}
+        ac.event_closes = {ev['element'] for ev in self.timed if ev['action'] == 'close'}
         self.ac = ac.build()
         self._cables()
         self._capacitors()
@@ -822,8 +823,25 @@ class _EmtBuilder:
             if brk is not None and ev['action'] in ('trip', 'close'):
                 changed = self.ac.operate_breaker(brk, ev['action'], t, state) or changed
                 continue
-            self.warnings.append(f"Event at {ev['t']:g} s: no converter, load or switch '{name}'; not applied.")
+            if brk is None and name in self.ac.not_operated:
+                continue            # a switch of this network that the study cannot operate: said, with why, as it was built
+            self.warnings.append(f"Event at {ev['t']:g} s: {self._no_target(name, ev['action'])}; not applied.")
         return changed
+
+    def _no_target(self, name, action):
+        """Why an event finds nothing to act on: its element is in the network but not in the run, or there is none."""
+        if self.ac.find_breaker(name) is not None:
+            return f"switch '{name}' can be tripped or closed, not '{action}'"
+        for table, kind in (('switch', 'switch'), ('load', 'load'), ('motor', 'motor'), ('shunt', 'shunt'), ('line', 'line'),
+                            ('trafo', 'transformer'), ('trafo3w', 'transformer'), ('gen', 'generator'), ('sgen', 'static generator'),
+                            ('storage', 'storage'), ('ext_grid', 'external grid'), ('vsc', 'converter')):
+            for i in self.net[table].index if table in self.net else ():
+                if name not in (str(self.net[table].at[i, 'name']), str(_row_id(self.net, table, i)), _label(self.net, table, i)):
+                    continue
+                if table in ('switch', 'load', 'vsc'):
+                    return f"{kind} '{name}' is in the network but not in the EMT study (out of service, or without supply at the start)"
+                return f"'{name}' is a {kind}, and events operate converters, loads and switches: name the switch in front of it"
+        return f"no converter, load or switch '{name}'"
 
     def controller(self, t, state):
         changed = bool(self.timed) and self._apply_events(t, state)
@@ -1379,6 +1397,8 @@ def emt_study(net, params, in_data=None):
                                  't_trip_ms': _round(b.ac.t_trip * 1e3),
                                  'opened_ms': [_round(x * 1e3) if x is not None else None for x in tr['opened']]}
                                 for tr in b.ac.line_trips]
+    if b.ac.dead:
+        result['energised_sections'] = _dead_result(sim, b.ac, net)
     if b.ac.breakers:
         # Each AC breaker a timed event operated: each operation, when commanded and when each pole (a, b, c) moved.
         result['ac_breakers'] = [{'label': rec['label'], 'id': _row_id(net, 'switch', rec['switch']),
@@ -1593,6 +1613,27 @@ def _ac_results(sim, ac, net, t_fine, fault):
                                         'i_sym_ka': _round(i_sym * 1e-3) if i_sym is not None else None,
                                         'waveform': _waveform(t, i, None, t_fine)})
     return {'buses': buses, 'branches': branches, 'fault': fault_out}
+
+
+def _dead_result(sim, ac, net):
+    """
+    What was dead at the start and energised by the run's closing events: each
+    bus's, and each open line end's, highest instantaneous phase voltage (per
+    unit of the nominal phase voltage's peak) and when.
+    """
+    t = sim['t']
+
+    def peak(nodes, vn):
+        v = np.abs(sim['v'][:, nodes])
+        j, k = np.unravel_index(int(np.argmax(v)), v.shape)
+        return {'v_peak_pu': _round(float(v[j, k]) / (vn * math.sqrt(2.0 / 3.0))), 't_peak_ms': _round(float(t[j]) * 1e3)}
+    out = {'buses': [{'name': str(net.bus.at[b, 'name']), 'id': _row_id(net, 'bus', b), 'label': _label(net, 'bus', b),
+                      **peak(ac.nodes[b], ac.vn[b])} for b in ac.dead.buses], 'line_ends': []}
+    for (li, side), nodes in ac.line_ends.items():
+        bus = int(net.line.at[li, f'{side}_bus'])
+        out['line_ends'].append({'line': _label(net, 'line', li), 'id': _row_id(net, 'line', li), 'end': side,
+                                 'bus': _label(net, 'bus', bus), **peak(nodes, float(net.bus.at[bus, 'vn_kv']) * 1e3)})
+    return out
 
 
 def _energise_trafo_result(sim, ac, cycles=6):
