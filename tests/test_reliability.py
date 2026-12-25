@@ -364,3 +364,190 @@ def test_a_time_series_run_past_its_window_is_read_at_its_ceiling():
     ts = {'time_step_s': 3600, 'stores': {b['name']: {'id': b['id'], 'soc': [100.0]} for b in bats}, 'loads': {}}
     _, storage, _ = rel.time_series_inputs(ts, pay)
     assert storage['PCS1'] == pytest.approx([0.8 * 0.635])
+
+
+def _feeder(plain=('SW1', 'SW2'), tie=False):
+    """Grid - CB_1 - A (1 MW) - SW1 - B (2 MW) - SW2 - C (4 MW), each bus with a rate of its own; with tie, a second
+    feeder from the grid, CB_2 - D, and an open switch TIE from D to C."""
+    bus = lambda b: {'id': b, 'v_nom_kv': 20.0}  # noqa: E731
+    sw = lambda i, f, t, closed=True: {'id': i, 'from_bus': f, 'to_bus': t, 'normally_closed': closed}  # noqa: E731
+    more = [sw('CB_2', 'G', 'D'), sw('TIE', 'D', 'C', False)] if tie else []
+    site = {'id': 'F', 'buses': [bus(b) for b in ('G', 'A', 'B', 'C') + (('D',) if tie else ())], 'branches': [],
+            'transformers': [], 'converters': [], 'machines': [],
+            'switches': [sw('CB_1', 'G', 'A'), sw('SW1', 'A', 'B'), sw('SW2', 'B', 'C')] + more,
+            'loads': [{'id': f'L{b}', 'bus': b, 'p_mw': mw} for b, mw in (('A', 1.0), ('B', 2.0), ('C', 4.0))],
+            'islands': [{'id': 'NORMAL', 'open_switches': [], 'grid_connected': True, 'energized_source_ids': []}]}
+    params = {'grid_buses': ['G'], 'it_loads': [], 'plain_switches': list(plain) + (['TIE'] if tie else []),
+              'element_data': {'A': {'rate': 0.1}, 'B': {'rate': 0.2}, 'C': {'rate': 0.4}}}
+    return site, params
+
+
+def _feeder_faults(tie=False, plain=('SW1', 'SW2'), **kw):
+    site, params = _feeder(plain, tie)
+    events, zones, _ = rel.enumerate_events(site, {**params, **kw})
+    return events, {e['buses'][0]: e for e in events if e['class'] == 'zone' and e['buses'][0] in 'ABC'}, zones
+
+
+def test_plain_switches_trip_with_their_zone_and_isolate_the_failed_section():
+    """7 MW is out for the 5 min of switching whichever section fails, then what the failed one still cuts off."""
+    _, by, zones = _feeder_faults()
+    (z,) = [z for z in zones if 'A' in z['buses']]
+    assert z['members'] == ['CB_1'] and [x['buses'] for x in z['sections']] == [['A'], ['B'], ['C']]
+    assert [by[b]['freq'] for b in 'ABC'] == pytest.approx([0.1, 0.2, 0.4])
+    after = 48 - H_REST
+    assert [by[b]['aux'] for b in 'ABC'] == pytest.approx([7 * 48, 7 * H_REST + 6 * after, 7 * H_REST + 4 * after])
+    assert [by[b]['also'] for b in 'ABC'] == [['SW1'], ['SW1', 'SW2'], ['SW2']]
+
+
+def test_an_open_tie_picks_up_the_healthy_sections_beyond_the_failed_one():
+    events, by, _ = _feeder_faults(tie=True)
+    after = 48 - H_REST
+    assert [by[b]['aux'] for b in 'ABC'] == pytest.approx([7 * H_REST + mw * after for mw in (1, 2, 4)])
+    close = {e['buses'][0]: e['aux'] for e in events if e['class'] == 'close'}
+    assert close == pytest.approx({'A': 6 * after, 'B': 4 * after})     # a tie that fails to close: until the repair
+
+
+def test_a_switching_time_as_long_as_the_repair_gains_nothing():
+    _, by, _ = _feeder_faults(restore_min=48 * 60)
+    assert [by[b]['aux'] for b in 'ABC'] == pytest.approx([7 * 48] * 3)
+
+
+def test_a_zone_counts_its_default_bus_section_once():
+    site, params = _feeder()
+    events, _, p = rel.enumerate_events(site, {**params, 'element_data': None})
+    freq = {e['buses'][0]: e['freq'] for e in events if e['class'] == 'zone'}
+    assert freq == pytest.approx({'A': p['lam_zone'], 'B': 0.0, 'C': 0.0, 'G': p['lam_zone']})
+
+
+def test_maintenance_beyond_the_switching_counts_only_what_it_adds():
+    """With CB_2 out for maintenance the tie feeds nothing, and nothing is lost that the fault does not lose alone."""
+    events, _, _ = _feeder_faults(tie=True)
+    assert not [e for e in events if e['class'] == 'maint' and e['zone'].startswith('A')]
+
+
+def test_the_expected_energy_of_a_divided_zone_is_its_events_in_the_workbook_too():
+    site, params = _feeder(tie=True)
+    r = rel.evaluate(site, {**params, 'include_second_order': True})
+    assert sum(e['freq'] * e['aux'] for e in r['events']) == pytest.approx(r['aux_mwh_yr'])
+    assert openpyxl.load_workbook(io.BytesIO(rel.workbook(r)))['Events'].max_row > len(r['events'])
+
+
+def _drawn_zones(payload):
+    site, _, drawn, _, _ = rel._drawn(payload)
+    return rel.zones(site, dict(rel.DEFAULTS, **drawn))
+
+
+def _radial(kind):
+    """The radial reference without its gas engine, a switch of a type at the head of cable LA2 (None: no switch)."""
+    with open(os.path.join(REF, 'reference_radial.diagram_payload.json'), encoding='utf-8') as fh:
+        d = json.load(fh)
+    for k in [k for k, v in d.items() if isinstance(v, dict) and str(v.get('typ', '')).startswith('Generator')]:
+        d.pop(k)
+    of = lambda n: next(v['name'] for v in d.values() if isinstance(v, dict) and v.get('userFriendlyName') == n)  # noqa: E731
+    if kind is not None:
+        d['900'] = {'typ': 'Switch9', 'id': 'sw9', 'name': 'SW_LA2', 'userFriendlyName': 'SW_LA2', 'bus': of('A1'),
+                    'element': of('LA2'), 'et': 'l', 'type': kind, 'closed': 'true', 'in_ka': '0', 'z_ohm': '0'}
+    return d
+
+
+@pytest.mark.parametrize('kind', ['LS', 'LBS', 'DS', ' lbs '])
+def test_a_plain_switch_drawn_in_a_feeder_isolates_but_does_not_clear(kind):
+    """A fault beyond it still trips the feeder's breaker: one zone in two sections (every switch was a breaker)."""
+    (z,) = [z for z in _drawn_zones(_radial(kind)) if 'SW_LA2' in str(z['sections'])]
+    assert 'SW_LA2' not in z['members'] and len(z['sections']) == 2
+
+
+@pytest.mark.parametrize('kind', ['CB', '', 'fuse'])
+def test_a_breaker_or_an_unknown_type_still_bounds_a_zone(kind):
+    assert [z for z in _drawn_zones(_radial(kind)) if 'SW_LA2' in z['members']]
+    assert all(len(z['sections']) == 1 for z in _drawn_zones(_radial(kind)))
+
+
+@pytest.mark.parametrize('kind, restore_min, mwh', [('LBS', 5, 16.901), ('LBS', 48 * 60, 19.776), (None, 5, 19.776)])
+def test_the_radial_feeder_agrees_with_etap(kind, restore_min, mwh):
+    """ETAP 19.0.1's distribution reliability on the same feeder, switch and switching times: energy not supplied."""
+    events = rel.study(_radial(kind), {'restore_min': restore_min})['events']
+    assert sum(e['freq'] * e['aux'] for e in events if e['class'] == 'zone') == pytest.approx(mwh, rel=1e-3)
+
+
+@pytest.mark.parametrize('tie', [False, True])
+def test_the_monte_carlo_replays_a_divided_zone_as_the_enumeration_found_it(tie):
+    events, _, _ = _feeder_faults(tie=tie, _recipes=True, include_second_order=True)
+    site, params = _feeder(tie=tie)
+    net = rel.Network(site, site['islands'][0], dict(rel.DEFAULTS, **params))
+    for e in events:
+        assert rel._replay(net, e['recipe'], 'hot', 1.0, 1.0, None, {}) == pytest.approx((e['it_hot'], e['aux']))
+
+
+_ETAP_SWITCHES = {'SW_LA2': ('A1', 'LA2', 'l', 'true'), 'SW_LA1E': ('A1', 'LA1', 'l', 'true'),
+                  'SW_LB2': ('B1', 'LB2', 'l', 'true'), 'TIE': ('A2', 'B2', 'b', 'false')}
+
+
+@pytest.mark.parametrize('tie_type', ['LBS', 'CB'])
+@pytest.mark.parametrize('names, mwh, village_h', [
+    (('SW_LA2', 'TIE'), 15.918708, 2.547333), (('SW_LA1E', 'SW_LA2', 'SW_LB2'), 13.067667, 2.547333),
+    (('SW_LA1E', 'SW_LA2', 'SW_LB2', 'TIE'), 9.210375, 0.630667)])
+def test_several_switches_and_an_open_tie_agree_with_etap(names, mwh, village_h, tie_type):
+    """ETAP 19.0.1 again. With the cable LA1 a section of its own, the bus section's default rate is still A1's,
+    and an open breaker as the tie does not draw it to its own end."""
+    d = _radial(None)
+    of = lambda n: next(v['name'] for v in d.values() if isinstance(v, dict) and v.get('userFriendlyName') == n)  # noqa: E731
+    for i, n in enumerate(names):
+        bus, element, et, closed = _ETAP_SWITCHES[n]
+        d[str(900 + i)] = {'typ': f'Switch{9 + i}', 'id': n, 'name': n, 'userFriendlyName': n, 'bus': of(bus),
+                           'element': of(element), 'et': et, 'type': tie_type if n == 'TIE' else 'LBS',
+                           'closed': closed, 'in_ka': '0', 'z_ohm': '0'}
+    total = lambda: sum(e['freq'] * e['aux'] for e in rel.study(d)['events'] if e['class'] == 'zone')  # noqa: E731
+    assert total() == pytest.approx(mwh, rel=1e-6)
+    for v in d.values():
+        if isinstance(v, dict) and str(v.get('typ', '')).startswith('Load') and v['userFriendlyName'] != 'Village A':
+            v['p_mw'] = 0
+    assert total() / 1.5 == pytest.approx(village_h, rel=1e-5)
+
+
+@pytest.mark.parametrize('plain, hv_breaker, mwh, village', [
+    (['CB_A'], False, 19.7895, (0.093, 4.464)),
+    (['CB_A', 'CB_B', 'CB_T1', 'Wind feeder breaker'], True, 19.833333, (0.275, 4.479167)),
+    (['CB_A', 'CB_B', 'CB_T1', 'Wind feeder breaker'], False, 19.833333, (0.275, 4.479167))])
+def test_a_fault_with_no_breaker_of_its_own_trips_the_next_one_upstream(plain, hv_breaker, mwh, village):
+    """Feeder breakers made plain switches: a fault trips the transformer's breaker, the one on its 110 kV side, or with
+    none the whole network, and the switches then isolate it. It was left out. By hand: Village's own 0.093 a year for
+    48 h, and the other 0.182 for the 5 min of switching."""
+    d = _radial(None)
+    of = lambda n: next(v for v in d.values() if isinstance(v, dict) and v.get('userFriendlyName') == n)  # noqa: E731
+    for n in plain:
+        of(n)['type'] = 'LBS'
+    if hv_breaker:
+        d['900'] = {'typ': 'Switch9', 'id': 'h', 'name': 'CB_HV', 'userFriendlyName': 'CB_HV', 'et': 't', 'type': 'CB',
+                    'bus': of('110 kV supply')['name'], 'element': of('Main transformer')['name'], 'closed': 'true',
+                    'in_ka': '0', 'z_ohm': '0'}
+    for v in d.values():
+        if isinstance(v, dict) and str(v.get('typ')).startswith('Bus'):
+            v['rel_failure_rate'] = 0 if v['userFriendlyName'] in ('A2', 'B2', 'LV network A') else 0.001
+    zone = lambda r: [e for e in r['events'] if e['class'] == 'zone' and e['aux'] > 0]  # noqa: E731
+    out = rel.study(d)
+    assert sum(e['freq'] * e['aux'] for e in zone(out)) == pytest.approx(mwh, rel=1e-6)
+    assert bool(out['warnings']) == (len(plain) == 4 and not hv_breaker)
+    for v in d.values():
+        if isinstance(v, dict) and str(v.get('typ', '')).startswith('Load') and v['userFriendlyName'] != 'Village A':
+            v['p_mw'] = 0
+    mine = zone(rel.study(d))
+    assert (sum(e['freq'] for e in mine), sum(e['freq'] * e['aux'] for e in mine) / 1.5) == pytest.approx(village, rel=1e-6)
+
+
+def test_a_stub_between_a_breaker_and_its_transformer_is_no_bus_section():
+    """CB_1 - T1 (110/20) - B, one zone with nothing to clear a fault at 20 kV: the transformer and one bus section."""
+    site, params = _feeder()
+    site['buses'] += [{'id': 'T1.hv', 'v_nom_kv': 110.0}]
+    site['switches'] = [{'id': 'CB_1', 'from_bus': 'G', 'to_bus': 'T1.hv', 'normally_closed': True}]
+    site['transformers'] = [{'id': 'T1', 'hv_bus': 'T1.hv', 'lv_bus': 'A'}]
+    zones = {tuple(z['buses']): z for z in rel.zones(site, dict(rel.DEFAULTS, **params))}
+    assert zones[('A', 'T1.hv')]['members'] == ['CB_1'] and zones[('A', 'T1.hv')]['bus_sections'] == [['A']]
+    assert zones[('B',)]['members'] == []
+
+
+def test_a_large_network_without_breakers_names_twenty_of_its_elements():
+    buses = [{'id': f'B{i:02d}', 'v_nom_kv': 110.0} for i in range(26)]
+    lines = [{'id': f'L{i:02d}', 'from_bus': f'B{i:02d}', 'to_bus': f'B{i + 1:02d}'} for i in range(25)]
+    (note,) = rel.unprotected_zones({'buses': buses, 'branches': lines, 'transformers': [], 'switches': []}, dict(rel.DEFAULTS))
+    assert 'L19 and 5 more: ' in note and 'L20' not in note
