@@ -1826,9 +1826,10 @@ def _ext_grid_vsource_impedance(element_data, bus_voltage_ll):
         bus_voltage_ll, s_sc_max, rx_max, r0x0_max,
         s_sc_min if s_sc_min > 0.1 else None,
     )
-    mvasc_part = f" Mvasc3={s_sc_max:g}"
-    if s_sc_min > 0.1:
-        mvasc_part += f" Mvasc1={s_sc_min:g}"
+    # Mvasc1 always, and no larger: without it OpenDSS takes 2100 MVA, which beside a grid
+    # below 1400 MVA is a negative R0, and below about 150 MVA an error.
+    mvasc1 = min(s_sc_min, s_sc_max) if s_sc_min > 0.1 else s_sc_max
+    mvasc_part = f" Mvasc3={s_sc_max:g} Mvasc1={mvasc1:g}"
     if rx_max > 0:
         mvasc_part += f" x1r1={1.0 / rx_max:g}"
     if thev is not None:
@@ -1889,7 +1890,11 @@ def _prescan_external_grid(in_data):
 
 
 def _new_circuit_command(ext_scan):
-    """OpenDSS New Circuit line including Mvasc3 (s_sc_max_mva) when known."""
+    """
+    OpenDSS New Circuit line including Mvasc3 (s_sc_max_mva) when known, with
+    Mvasc1 the same: OpenDSS refuses its default, 2100 MVA, beside a weak grid.
+    The external grid's own data replaces both when it is created.
+    """
     if not ext_scan:
         return 'New Circuit.OpenDSS_Circuit'
     parts = [
@@ -1900,7 +1905,7 @@ def _new_circuit_command(ext_scan):
         f"angle={ext_scan['angle']}",
     ]
     if ext_scan.get('mvasc3'):
-        parts.append(f"Mvasc3={ext_scan['mvasc3']}")
+        parts.append(f"Mvasc3={ext_scan['mvasc3']} Mvasc1={ext_scan['mvasc3']}")
     return ' '.join(parts)
 
 def _opendss_active_element_voltage(dss_mod):
