@@ -3789,8 +3789,8 @@ def create_transformer3w_element(dss, element_data, element_name, element_id, Bu
             cmd_parts.append(f"Taps=({tap_hv} {tap_mv} {tap_lv})")
         if noloadloss > 0:
             cmd_parts.append(f"%noloadloss={noloadloss}")
-        if i0_percent != 0:   # pandapower uses |i0|, always inductive
-            cmd_parts.append(f"%imag={abs(i0_percent)}")
+        if i0_percent != 0:   # negative: charging, as in pandapower (pf_trafo_charging)
+            cmd_parts.append(f"%imag={i0_percent}")
 
         transformer_cmd = " ".join(cmd_parts)
         execute_dss_command(transformer_cmd)
@@ -3962,11 +3962,10 @@ def create_transformer_element(dss, element_data, element_name, element_id, Busb
                 transformer_cmd += f" %noloadloss={noloadloss_percent}"
             
             # %imag is the magnetizing current as % of rated current (scalar property).
-            # pandapower takes |i0| and always makes the branch inductive ("transformers always
-            # behave inductive"), whatever its sign: a negative i0 (MATPOWER transformer charging,
-            # GB reduced, case300) is the same magnetising current here, so both engines agree.
+            # A negative one is charging (MATPOWER's transformer b: IEEE 118-bus, case300, GB
+            # reduced), which supplies reactive power, as in pandapower (pf_trafo_charging).
             if i0_percent != 0:
-                transformer_cmd += f" %imag={abs(i0_percent)}"
+                transformer_cmd += f" %imag={i0_percent}"
             
             # Harmonic analysis property: XRConst
             # When Yes, X/R ratio is constant for all frequencies (series RL model)
@@ -7441,6 +7440,27 @@ def _set_harmonic_resistances(execute_dss_command, rows, h, eddy_percent):
         execute_dss_command(f"Edit Transformer.{name} %Rs=[{' '.join(f'{r * k:.9g}' for r in percent)}]")
 
 
+def _harmonic_charging(dss, transformers):
+    """[(transformer, its %imag)] of those with charging: a negative %imag."""
+    rows = []
+    for name in transformers:
+        dss.Transformers.Name(name)
+        imag = float(dss.Properties.Value('%imag') or 0.0)
+        if imag < 0:
+            rows.append((name, imag))
+    return rows
+
+
+def _set_harmonic_charging(execute_dss_command, rows, h):
+    """
+    Each transformer's charging at harmonic h. OpenDSS divides %imag's
+    susceptance by h, as an inductor's; charging is a capacitor, whose
+    susceptance grows with h.
+    """
+    for name, imag in rows:
+        execute_dss_command(f'Edit Transformer.{name} %imag={imag * h * h:.9g}')
+
+
 def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterations,
                       tolerance, controlmode, harmonics, neglect_load_y=False,
                       export_commands=False, skin_effect=False, transformer_eddy_percent=None):
@@ -7787,14 +7807,16 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
 
     sampled_orders = all_harmonics
     try:
-        if skin_effect:
-            # Each order on its own, its resistances set first. Every solve samples the fundamental's saved voltages
-            # before its own order.
+        trafo_names = list(TransformersDict.values()) + list(Transformers3WDict.values())
+        charging = _harmonic_charging(dss, trafo_names)
+        if skin_effect or charging:
+            # Each order on its own, its resistances and charging set first. Every solve samples the fundamental's
+            # saved voltages before its own order.
             sampled_orders = [n for h in all_harmonics if h > 1 for n in (1, h)]
-            rows = _harmonic_resistances(dss, in_data, LinesDict,
-                                         list(TransformersDict.values()) + list(Transformers3WDict.values()))
+            rows = _harmonic_resistances(dss, in_data, LinesDict, trafo_names) if skin_effect else ([], [])
             for h in sampled_orders[1::2]:
                 _set_harmonic_resistances(execute_dss_command, rows, h, eddy)
+                _set_harmonic_charging(execute_dss_command, charging, h)
                 execute_dss_command(f'set harmonics=[{h}]')
                 execute_dss_command('solve')
         else:

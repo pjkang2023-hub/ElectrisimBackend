@@ -239,9 +239,9 @@ def _dss_from_request(data, kv_bases):
     dss_direct.Text.Command('solve')
 
 
-def test_negative_i0_is_the_same_magnetising_current_as_in_pandapower():
-    # IEEE 300-bus: MATPOWER's transformer charging comes over as a negative i0_percent, and
-    # pandapower takes |i0| as an inductive magnetising branch. OpenDSS must draw the same Q.
+def test_negative_i0_is_the_same_charging_as_in_pandapower():
+    # IEEE 300-bus: MATPOWER's transformer charging comes over as a negative i0_percent, which
+    # supplies reactive power (pf_trafo_charging). OpenDSS must supply the same.
     net = pp.create_empty_network()
     a, b = pp.create_bus(net, 345), pp.create_bus(net, 138)
     pp.create_ext_grid(net, a)
@@ -249,7 +249,7 @@ def test_negative_i0_is_the_same_magnetising_current_as_in_pandapower():
                                           vk_percent=68.3, pfe_kw=0, i0_percent=-1.378)
     pp.runpp(net)
     q_pp = net.res_ext_grid.q_mvar[0]
-    assert q_pp > 100                      # inductive: the grid supplies it
+    assert q_pp < -100                     # charging: the grid absorbs it
 
     data = {'1': {'typ': 'Bus', 'name': 'a', 'id': 'a', 'vn_kv': '345'},
             '2': {'typ': 'Bus', 'name': 'b', 'id': 'b', 'vn_kv': '138'},
