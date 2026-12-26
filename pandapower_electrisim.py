@@ -29,6 +29,7 @@ from copy import deepcopy
 import weakref
 import der_electrisim
 import converter_rating
+import limit_check
 
 from storage_q_capability import resolve_storage_pq, storage_rating_warning
 from sc_fault_location import (
@@ -13189,8 +13190,8 @@ def contingency_analysis(net, contingency_params):
                 # Check voltage violations
                 if voltage_limits:
                     voltage_violations = net_cont.res_bus[
-                        (net_cont.res_bus.vm_pu < min_vm_pu) | 
-                        (net_cont.res_bus.vm_pu > max_vm_pu)
+                        limit_check.below(net_cont.res_bus.vm_pu, min_vm_pu) |
+                        limit_check.above(net_cont.res_bus.vm_pu, max_vm_pu)
                     ]
                     for bus_idx, bus_data in voltage_violations.iterrows():
                         bus_name = _contingency_friendly_name(net, net_cont.bus.loc[bus_idx, 'name'])
@@ -13198,7 +13199,7 @@ def contingency_analysis(net, contingency_params):
                             'type': 'voltage',
                             'element': f"Bus_{bus_name}",
                             'description': f"Voltage violation: {bus_data.vm_pu:.3f} p.u.",
-                            'severity': 'high' if bus_data.vm_pu < 0.9 or bus_data.vm_pu > 1.1 else 'medium'
+                            'severity': 'high' if limit_check.below(bus_data.vm_pu, 0.9) or limit_check.above(bus_data.vm_pu, 1.1) else 'medium'
                         })
                 
                 # Check thermal violations
@@ -13206,7 +13207,7 @@ def contingency_analysis(net, contingency_params):
                     # Check line loading
                     if not net_cont.res_line.empty:
                         line_overloads = net_cont.res_line[
-                            net_cont.res_line.loading_percent > max_loading_percent
+                            limit_check.above(net_cont.res_line.loading_percent, max_loading_percent)
                         ]
                         for line_idx, line_data in line_overloads.iterrows():
                             line_name = _contingency_friendly_name(net, net_cont.line.loc[line_idx, 'name'])
@@ -13220,7 +13221,7 @@ def contingency_analysis(net, contingency_params):
                     # Check transformer loading
                     if not net_cont.res_trafo.empty:
                         trafo_overloads = net_cont.res_trafo[
-                            net_cont.res_trafo.loading_percent > max_loading_percent
+                            limit_check.above(net_cont.res_trafo.loading_percent, max_loading_percent)
                         ]
                         for trafo_idx, trafo_data in trafo_overloads.iterrows():
                             trafo_name = _contingency_friendly_name(net, net_cont.trafo.loc[trafo_idx, 'name'])
@@ -13233,7 +13234,7 @@ def contingency_analysis(net, contingency_params):
 
                     if not net_cont.res_trafo3w.empty:
                         trafo3w_overloads = net_cont.res_trafo3w[
-                            net_cont.res_trafo3w.loading_percent > max_loading_percent
+                            limit_check.above(net_cont.res_trafo3w.loading_percent, max_loading_percent)
                         ]
                         for trafo_idx, trafo_data in trafo3w_overloads.iterrows():
                             trafo_name = _contingency_friendly_name(net, net_cont.trafo3w.loc[trafo_idx, 'name'])
