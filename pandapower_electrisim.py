@@ -8,6 +8,8 @@ import sc_current_sources
 sc_current_sources.install()     # IEC 60909's single-phase current-source share
 import pf_zip_loads
 pf_zip_loads.install()           # each bus draws what its constant-Z and constant-I loads do
+import pf_trafo_charging
+pf_trafo_charging.install()      # a negative i0_percent is charging, not magnetising current
 import pandapower.plotting as plt
 from pandapower.diagnostic import diagnostic
 import pandapower.topology as top
@@ -1348,6 +1350,8 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
     if is_sc:
         lines.append("import pandapower.shortcircuit as sc")
     lines.append("")
+    if any((net[t]['i0_percent'] < 0).any() for t in ('trafo', 'trafo3w') if len(net[t])):
+        lines.extend(pf_trafo_charging.EXPORT_LINES)
     
     # Get frequency from network
     frequency = net.f_hz
