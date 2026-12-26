@@ -15,6 +15,7 @@ import pandas as pd
 import pandapower as pp
 from pandapower import topology as top
 
+from limit_check import above, below
 from pandapower_electrisim import _contingency_friendly_name, _json_serialize_default
 
 N11_MAX_CASES = 400
@@ -114,7 +115,7 @@ def _count_violations(
                 "limit": "supplied",
             })
     if voltage_limits and hasattr(net, "res_bus") and not net.res_bus.empty:
-        bad = net.res_bus[(net.res_bus.vm_pu < min_vm_pu) | (net.res_bus.vm_pu > max_vm_pu)]
+        bad = net.res_bus[below(net.res_bus.vm_pu, min_vm_pu) | above(net.res_bus.vm_pu, max_vm_pu)]
         for bus_idx, row in bad.iterrows():
             raw, nm = _named(net, net.bus, bus_idx)
             vm = float(row.vm_pu)
@@ -127,7 +128,7 @@ def _count_violations(
             })
     if thermal_limits:
         if hasattr(net, "res_line") and not net.res_line.empty:
-            ol = net.res_line[net.res_line.loading_percent > max_loading_percent]
+            ol = net.res_line[above(net.res_line.loading_percent, max_loading_percent)]
             for li, row in ol.iterrows():
                 raw, nm = _named(net, net.line, li)
                 ld = float(row.loading_percent)
@@ -141,7 +142,7 @@ def _count_violations(
         for table, results in (("trafo", "res_trafo"), ("trafo3w", "res_trafo3w")):
             if not hasattr(net, results) or net[results].empty:
                 continue
-            ot = net[results][net[results].loading_percent > max_loading_percent]
+            ot = net[results][above(net[results].loading_percent, max_loading_percent)]
             for ti, row in ot.iterrows():
                 raw, nm = _named(net, net[table], ti)
                 ld = float(row.loading_percent)

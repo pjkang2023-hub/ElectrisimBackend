@@ -39,6 +39,7 @@ import pandas as pd
 import electrisim_spec_layer
 import pf_trafo_charging
 import sc_current_sources
+from limit_check import above, below
 
 # IEC 60909's single-phase share of a current source, whichever module runs a short circuit first.
 sc_current_sources.install()
@@ -1070,16 +1071,16 @@ def solve(net, vm_min_pu=0.95, vm_max_pu=1.05, max_loading_percent=100.0):
 
     voltage_issues = [
         {'id': b['id'], 'vm_pu': b['vm_pu'],
-         'issue': 'undervoltage' if b['vm_pu'] < vm_min_pu else 'overvoltage'}
+         'issue': 'undervoltage' if below(b['vm_pu'], vm_min_pu) else 'overvoltage'}
         for b in buses
-        if b['vm_pu'] is not None and not (vm_min_pu <= b['vm_pu'] <= vm_max_pu)
+        if b['vm_pu'] is not None and (below(b['vm_pu'], vm_min_pu) or above(b['vm_pu'], vm_max_pu))
     ]
     overloads = [
         {'id': e['id'], 'kind': kind, 'loading_percent': e['loading_percent']}
         for kind, rows in (('line', lines), ('transformer', trafos),
                            ('three-winding transformer', trafos3w))
         for e in rows
-        if e['loading_percent'] is not None and e['loading_percent'] > max_loading_percent
+        if e['loading_percent'] is not None and above(e['loading_percent'], max_loading_percent)
     ]
 
     def total(table, res, col):
