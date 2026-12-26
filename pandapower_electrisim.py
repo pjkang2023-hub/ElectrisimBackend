@@ -10,6 +10,8 @@ import pf_zip_loads
 pf_zip_loads.install()           # each bus draws what its constant-Z and constant-I loads do
 import pf_trafo_charging
 pf_trafo_charging.install()      # a negative i0_percent is charging, not magnetising current
+import pf_q_limits
+pf_q_limits.install()            # a generator comes off a reactive limit it need not be at
 import pandapower.plotting as plt
 from pandapower.diagnostic import diagnostic
 import pandapower.topology as top
