@@ -12898,6 +12898,47 @@ def _contingency_transfer(net_cont, ties, **pf_kwargs):
     return closed
 
 
+def _contingency_gens_beyond_limits(net):
+    """The generators the last load flow left outside their reactive limits, furthest first: (name, Q, the limit passed)."""
+    out = []
+    for i in net.gen.index[net.gen.in_service]:
+        q = float(net.res_gen.at[i, 'q_mvar'])
+        for col, sign in (('max_q_mvar', 1.0), ('min_q_mvar', -1.0)):
+            limit = float(net.gen.at[i, col]) if col in net.gen.columns and pd.notna(net.gen.at[i, col]) else np.inf * sign
+            if sign * (q - limit) > 1e-3:
+                bus = _contingency_friendly_name(net, net.bus.at[net.gen.at[i, 'bus'], 'name'])
+                name = _contingency_friendly_name(net, net.gen.at[i, 'name'])
+                out.append((sign * (q - limit), f'{name} at bus {bus}', q, limit))
+    return [row[1:] for row in sorted(out, key=lambda row: -row[0])]
+
+
+def _contingency_base_case(net, pf_q):
+    """
+    The base case's load flow; returns the reactive-limit setting the outages
+    run with. Limits its generators cannot all keep - pinned at them, the
+    network has no load flow - stopped the study with "Power Flow nr did not
+    converge", naming neither the limits nor a generator. It now runs without
+    them, as the load flow study does, and says so.
+    """
+    try:
+        _electrisim_runpp(net, algorithm='nr', calculate_voltage_angles=True, **pf_q)
+        return pf_q
+    except Exception as e:
+        if not pf_q['enforce_q_lims'] or 'did not converge' not in str(e).lower():
+            raise
+    free = {**pf_q, 'enforce_q_lims': False}
+    _electrisim_runpp(net, algorithm='nr', calculate_voltage_angles=True, **free)      # raises: the limits are not why
+    beyond = _contingency_gens_beyond_limits(net)
+    named = ', '.join(f'{name} ({q:.1f} Mvar, limit {limit:g})' for name, q, limit in beyond[:5])
+    _electrisim_warn(
+        net, 'No load flow was found with every generator inside its reactive limits, so this study ran with the limits '
+             f'off: voltages may be better than the generators can hold. In the base case {len(beyond)} '
+             f"generator{'s are' if len(beyond) != 1 else ' is'} outside: {named}"
+             + (f' and {len(beyond) - 5} more' if len(beyond) > 5 else '')
+             + '. Check their limits and voltage setpoints, and the transformer taps.')
+    return free
+
+
 def contingency_analysis(net, contingency_params):
     """
     Perform contingency analysis on the network.
@@ -12932,7 +12973,7 @@ def contingency_analysis(net, contingency_params):
         # Check if network has elements
         
         # Run base case power flow
-        _electrisim_runpp(net, algorithm='nr', calculate_voltage_angles=True, **pf_q)
+        pf_q = _contingency_base_case(net, pf_q)
         
         # Define contingency cases based on element type
         contingency_cases = []
@@ -13421,6 +13462,8 @@ def contingency_analysis(net, contingency_params):
             'worst_by_element': _contingency_worst_by_element(net, contingency_results),
             'inverter_sources': _contingency_inverter_sources(net),
         }
+        if getattr(net, 'warnings', None):
+            result['warnings'] = list(dict.fromkeys(net.warnings))
         
         # Sanitize NaN/Inf so the body is strict JSON (browser JSON.parse rejects NaN tokens).
         response = json.dumps(

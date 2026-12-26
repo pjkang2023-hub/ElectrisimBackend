@@ -33,3 +33,46 @@ def test_q_limits_on_by_default():
     # Held at 5 Mvar the generator can't keep its bus at 1.0 pu after an outage.
     assert _bus1_vm(off, 'L1') > 0.999
     assert _bus1_vm(on, 'L1') < _bus1_vm(off, 'L1') - 0.005
+
+
+def _unsupported(max_q):
+    # 60 MW and 30 Mvar at the end of a long line: without the generator's Q there is no load flow.
+    net = _net()
+    net.line['length_km'] = 200.0
+    net.gen['max_q_mvar'] = max_q
+    net.gen['min_q_mvar'] = -max_q
+    net.load['p_mw'], net.load['q_mvar'] = 90.0, 60.0
+    return net
+
+
+def test_a_base_case_beyond_its_limits_runs_without_them_and_says_so():
+    """It stopped at "Power Flow nr did not converge", with no word of the limits."""
+    result = json.loads(pe.contingency_analysis(_unsupported(5), {'element_type': 'line'}))
+    assert 'error' not in result
+    assert result['summary']['q_limits_enforced'] is False
+    assert len(result['contingency_results']) == 2
+    note, = [w for w in result['warnings'] if 'reactive limits' in w]
+    assert '1 generator is outside: G at bus B1 (' in note and 'limit 5)' in note
+
+
+def test_limits_the_generators_can_keep_are_enforced_without_a_warning():
+    result = json.loads(pe.contingency_analysis(_net(), {'element_type': 'line'}))
+    assert result['summary']['q_limits_enforced'] is True and 'warnings' not in result
+
+
+def test_a_base_case_that_fails_without_limits_too_is_an_error():
+    net = _unsupported(5)
+    net.load['p_mw'] = 5000.0
+    assert 'did not converge' in json.loads(pe.contingency_analysis(net, {'element_type': 'line'}))['error']
+
+
+def test_the_request_sets_the_frequency(monkeypatch):
+    """It ran at 50 Hz whatever the network: line charging a sixth low on a 60 Hz one."""
+    import app
+    seen = []
+    monkeypatch.setattr(pe, 'contingency_analysis', lambda net, params: seen.append(net.f_hz) or json.dumps({}))
+    monkeypatch.setattr(pe, 'create_busbars', lambda *a, **k: {})
+    monkeypatch.setattr(pe, 'create_other_elements', lambda *a, **k: None)
+    for extra in ({}, {'frequency': '60'}):
+        app.app.test_client().post('/', json={'0': {'typ': 'ContingencyAnalysisPandaPower Parameters', **extra}})
+    assert seen == [50.0, 60.0]

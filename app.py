@@ -1295,7 +1295,7 @@ def simulation():
                 }
                 
                 # Create network
-                net = pp.create_empty_network()
+                net = pp.create_empty_network(f_hz=_as_frequency(in_data[x].get('frequency', 50)))
                 Busbars = pandapower_electrisim.create_busbars(in_data, net)
                 pandapower_electrisim.create_other_elements(in_data, net, x, Busbars)
                 
