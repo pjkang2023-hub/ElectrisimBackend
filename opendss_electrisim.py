@@ -608,7 +608,8 @@ def _opendss_take_seed_load_flow(base_result, pp_out, drawn_data, note):
     The load-flow part of a harmonic result whose fundamental was seeded from Electrisim's load
     flow: OpenDSS's own did not converge, so its tables held its last iterate. Each row takes the
     seeded operating point's values (pandapower's, which the seeded fundamental reproduces), and
-    the warnings about OpenDSS's failed iterate give way to one saying what was done.
+    the warnings about OpenDSS's failed iterate give way to one saying what was done. An element
+    whose row there has no voltage (a load, a static generator) takes its bus's.
     """
     def rows(*tables):
         out = {}
@@ -622,19 +623,16 @@ def _opendss_take_seed_load_flow(base_result, pp_out, drawn_data, note):
     bus_of = {str(e.get('name')): e.get('bus') for e in drawn_data.values()
               if isinstance(e, dict) and e.get('bus') is not None}
     sources = {'busbars': ('busbars',), 'lines': ('lines',), 'loads': ('loads',),
-               'transformers': ('transformers',), 'shunts': ('shunts',),
+               'transformers': ('transformers',), 'transformers3w': ('transformers3W',),
+               'shunts': ('shunts',), 'capacitors': ('capacitors',), 'storages': ('storages',), 'pvsystems': (),
                'generators': ('generators', 'staticgenerators'), 'externalgrids': ('externalgrids',)}
     for table, from_tables in sources.items():
         by_name = rows(*from_tables)
         for row in base_result.get(table) or []:
-            src = by_name.get(str(row.get('name')))
-            if not src:
-                continue
+            src = by_name.get(str(row.get('name'))) or {}
             row.update({k: v for k, v in src.items() if k not in ('name', 'id') and not isinstance(v, (dict, list))})
-            if table in ('loads', 'shunts') and 'vm_pu' in row and 'vm_pu' not in src:
-                bus = pp_bus.get(str(bus_of.get(str(row.get('name')))))
-                if bus and 'vm_pu' in bus:
-                    row['vm_pu'] = bus['vm_pu']
+            bus = pp_bus.get(str(bus_of.get(str(row.get('name'))))) or {}
+            row.update({k: bus[k] for k in ('vm_pu', 'va_degree') if k in row and k not in src and k in bus})
     stale = ('The load flow did not converge', 'OpenDSS load flow did not converge')
     kept = [w for w in base_result.get('warnings') or []
             if not str(w).startswith(stale) and not (str(w).startswith("Load '") and ' draws ' in str(w))]
@@ -1904,6 +1902,28 @@ def _new_circuit_command(ext_scan):
     if ext_scan.get('mvasc3'):
         parts.append(f"Mvasc3={ext_scan['mvasc3']}")
     return ' '.join(parts)
+
+def _opendss_active_element_voltage(dss_mod):
+    """
+    (vm_pu, va_degree) at the active circuit element's own bus: its positive
+    sequence, as the busbars have it. 1 pu at 0 degrees when it has none.
+    """
+    vm_pu, va_degree = 1.0, 0.0
+    try:
+        bus_names = dss_mod.CktElement.BusNames()
+        bus_name = bus_names[0].split('.')[0] if bus_names else None
+        if bus_name and dss_mod.Circuit.SetActiveBus(bus_name) >= 0:
+            seq = dss_mod.Bus.SeqVoltages()
+            kv_base = dss_mod.Bus.kVBase()
+            if len(seq) >= 2 and kv_base > 0 and not math.isnan(seq[1]):
+                vm_pu = seq[1] / (kv_base * 1000.0)
+            bus_angles = dss_mod.Bus.puVmagAngle()
+            if len(bus_angles) >= 2 and not math.isnan(bus_angles[1]):
+                va_degree = bus_angles[1]
+    except Exception:
+        pass
+    return vm_pu, va_degree
+
 
 def _bus_vm_pu_from_opendss(V1_mag_ll_kv, BusbarsDictVoltage, matched_bus_id):
     """Per-unit L-L voltage: prefer OpenDSS calcv base over diagram vn_kv."""
@@ -6622,25 +6642,7 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                 p_mw = -(p_raw / 1000.0) if not math.isnan(p_raw) else 0.0
                 q_mvar = -(q_raw / 1000.0) if not math.isnan(q_raw) else 0.0
 
-                # Get voltage from bus (use CktElement so it works for Generator)
-                vm_pu = 1.0
-                va_degree = 0.0
-                # The bus's positive sequence, as for the busbars. This looked the
-                # bus up with SetActiveBus(index), which takes a name: it always
-                # failed, and every generator read 1.0 pu at 0 degrees.
-                try:
-                    bus_names = dss.CktElement.BusNames()
-                    gen_bus_name = bus_names[0].split('.')[0] if bus_names else None
-                    if gen_bus_name and dss.Circuit.SetActiveBus(gen_bus_name) >= 0:
-                        seq = dss.Bus.SeqVoltages()
-                        kv_base = dss.Bus.kVBase()
-                        if len(seq) >= 2 and kv_base > 0 and not math.isnan(seq[1]):
-                            vm_pu = seq[1] / (kv_base * 1000.0)
-                        bus_angles = dss.Bus.puVmagAngle()
-                        if len(bus_angles) >= 2 and not math.isnan(bus_angles[1]):
-                            va_degree = bus_angles[1]
-                except Exception as e:
-                    pass
+                vm_pu, va_degree = _opendss_active_element_voltage(dss)
             else:
                 # Generator is disabled - report zero values
                 p_mw = q_mvar = 0.0
@@ -6952,17 +6954,7 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                             else:
                                 p_mw = q_mvar = 0.0
 
-                            # Get voltage value from the capacitor's bus
-                            vm_pu = 1.0
-                            try:
-                                # Set the active bus to the capacitor's bus to get voltage value
-                                # Note: We need to find the bus index for this capacitor
-                                # For now, using default value until we can map capacitor to bus
-                                bus_angles = dss.Bus.puVmagAngle()
-                                if len(bus_angles) >= 1:
-                                    vm_pu = bus_angles[0] if not math.isnan(bus_angles[0]) else 1.0
-                            except Exception as e:
-                                pass
+                            vm_pu, _ = _opendss_active_element_voltage(dss)
                             # Convert IDs back to hash format for frontend
                             frontend_name = key
                             frontend_id = CapacitorsDictId[key]
@@ -7177,9 +7169,7 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                                 else:
                                     p_mw = q_mvar = 0.0
 
-                                # Get voltage value from the PVSystem's bus
-                                vm_pu = 1.0
-                                va_degree = 0.0
+                                vm_pu, va_degree = _opendss_active_element_voltage(dss)
                                 irradiance = 1.0
                                 temperature = 25.0
                                 
@@ -7189,12 +7179,6 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                                         irradiance = dss.PVsystems.Irradiance()
                                     if hasattr(dss.PVsystems, 'Pmpp'):
                                         temperature = 25  # Default temperature if not available
-
-                                    # Get voltage from current bus using bus voltage array
-                                    bus_angles = dss.Bus.puVmagAngle()
-                                    if len(bus_angles) >= 1:
-                                        vm_pu = bus_angles[0] if not math.isnan(bus_angles[0]) else 1.0
-                                        va_degree = bus_angles[1] if len(bus_angles) > 1 else 0.0
                                 except Exception as e:
                                     pass
 
