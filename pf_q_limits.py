@@ -14,8 +14,14 @@ voltage again and the load flow goes on, until there are none. Where that finds
 no load flow, or keeps returning to the same generators, the last solution
 inside the limits stands: pandapower's own, or one nearer.
 
+A load flow that does not converge ends it, unsolved. pandapower judges the
+limits from the unfinished one and goes on, which can end in a false solution:
+the 145-bus network without its 5,650 MW line has none, yet by the order of its
+elements "solved" with a bus at 0.815 pu and lines at nearly 180 degrees.
+
 ``install()`` replaces pandapower's loop. Once, process-wide; idempotent. A
-load flow with no generator on the wrong side is solved exactly as before.
+load flow that converges with no generator on the wrong side is solved exactly
+as before.
 """
 import importlib
 
@@ -69,10 +75,11 @@ def _limited_load_flow(newton, original):
 
         while True:
             success, iterations, branch = solve()
-            if not success and kept is not None:               # freed, they have no load flow: back to before
-                bus[:], gen[:], side, fixed, limited = kept
-                fix()
-                success, iterations, branch = solve()
+            if not success:                                    # its reactive powers say nothing about the limits
+                if kept is not None:                           # freed, they have no load flow: back to before
+                    bus[:], gen[:], side, fixed, limited = kept
+                    fix()
+                    success, iterations, branch = solve()
                 break
             on = gen[:, GEN_STATUS] > 0
             on[ref_gens] = False
@@ -84,7 +91,7 @@ def _limited_load_flow(newton, original):
                 limited = np.r_[limited, np.flatnonzero(high), np.flatnonzero(low)].astype(np.int64)
                 fix()
                 continue
-            if not success or releases >= MAX_RELEASES:
+            if releases >= MAX_RELEASES:
                 break
             off = _wrong_side(ppci, gen, side)
             if not off.any():

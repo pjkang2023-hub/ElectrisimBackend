@@ -147,3 +147,35 @@ def test_installing_twice_changes_nothing():
     first = newton._run_ac_pf_with_qlims_enforced
     pf_q_limits.install()
     assert newton._run_ac_pf_with_qlims_enforced is first
+
+
+@pytest.mark.parametrize('load, line', [(2.05, 3), (2.25, 4)])
+def test_limits_are_not_judged_from_a_load_flow_that_did_not_converge(load, line):
+    """pandapower goes on from the unfinished one, to a "solution" on the unstable side of the voltage curve."""
+    net = pn.case9()
+    net.load['scaling'], net.gen['p_mw'] = load, net.gen.p_mw * 1.5
+    net.line.at[line, 'in_service'] = False
+    false = _without_release(net)
+    jacobian = false._ppc['internal']['J'].toarray()
+    assert false.res_bus.vm_pu.min() < 0.75 and (np.linalg.eigvals(jacobian).real < 0).sum() == 1
+    with pytest.raises(pp.LoadflowNotConverged):
+        pp.runpp(net, enforce_q_lims=True)
+
+
+def test_a_failed_load_flow_ends_it_at_once(monkeypatch):
+    from pandapower.pf import run_newton_raphson_pf as newton
+    real, calls = newton._run_ac_pf_without_qlims_enforced, []
+
+    def solve(ppci, options):
+        out = real(ppci, options)
+        calls.append(1)
+        return out[0], len(calls) != 2, out[2]                  # the round after the first machine is fixed fails
+
+    monkeypatch.setattr(newton, '_run_ac_pf_without_qlims_enforced', solve)
+    net = _pair()
+    with pytest.raises(pp.LoadflowNotConverged):
+        pp.runpp(net, enforce_q_lims=True)
+    assert len(calls) == 2
+    monkeypatch.undo()
+    pp.runpp(net, enforce_q_lims=True)                         # and the network is left as it was
+    assert net.gen.in_service.all() and net.res_gen.at[1, 'vm_pu'] == pytest.approx(0.98, abs=1e-9)
