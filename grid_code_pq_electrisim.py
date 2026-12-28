@@ -773,13 +773,13 @@ def _pq_other_sources_at_bus(net, bus_idx, gen_info):
 
 
 def _pq_gens_have_q_limits(net):
-    """Whether any in-service generator carries a usable reactive range."""
+    """Whether any in-service generator carries reactive limits."""
     if net.gen.empty or not {'min_q_mvar', 'max_q_mvar'} <= set(net.gen.columns):
         return False
     gen = net.gen[net.gen['in_service']]
     q_min = pd.to_numeric(gen['min_q_mvar'], errors='coerce')
     q_max = pd.to_numeric(gen['max_q_mvar'], errors='coerce')
-    return bool((q_max > q_min).any())
+    return bool((q_max >= q_min).any())
 
 
 def _pq_set_gen_pq(net, g, p_gen, q_mvar):
