@@ -12,6 +12,8 @@ import pf_trafo_charging
 pf_trafo_charging.install()      # a negative i0_percent is charging, not magnetising current
 import pf_q_limits
 pf_q_limits.install()            # a generator comes off a reactive limit it need not be at
+import sc_low_voltage
+sc_low_voltage.install()         # IEC 60909 counts 1 kV itself as low voltage
 import pandapower.plotting as plt
 from pandapower.diagnostic import diagnostic
 import pandapower.topology as top
@@ -1355,6 +1357,8 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
     lines.append("")
     if any((net[t]['i0_percent'] < 0).any() for t in ('trafo', 'trafo3w') if len(net[t])):
         lines.extend(pf_trafo_charging.EXPORT_LINES)
+    if is_sc and (abs(net.bus['vn_kv'] - sc_low_voltage.LV_MAX_KV) < 1e-9).any():
+        lines.extend(sc_low_voltage.EXPORT_LINES)
     
     # Get frequency from network
     frequency = net.f_hz
@@ -3833,7 +3837,7 @@ def _electrisim_fold_neutral_impedance(net, lv_tol_percent=10):
         vn = float(row['vn_hv_kv'] if on_hv else row['vn_lv_kv'])
         sn = float(row['sn_mva'])
         vk, vkr = float(row['vk_percent']), float(row['vkr_percent'])
-        c_max = 1.1 if float(net.bus.at[int(row['lv_bus']), 'vn_kv']) >= 1.0 else (1.1 if lv_tol_percent == 10 else 1.05)
+        c_max = 1.05 if lv_tol_percent == 6 and sc_low_voltage.is_low_voltage(float(net.bus.at[int(row['lv_bus']), 'vn_kv'])) else 1.1
         k_t = 0.95 * c_max / (1.0 + 0.6 * math.sqrt(max(vk * vk - vkr * vkr, 0.0)) / 100.0)
         vk0 = safe_float(row.get('vk0_percent'), 0.0) or 0.0
         vkr0 = safe_float(row.get('vkr0_percent'), 0.0) or 0.0
