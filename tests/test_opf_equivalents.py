@@ -118,3 +118,20 @@ def test_multivoltage_with_its_extended_wards(client, quiet):
     assert out['total_cost'] == pytest.approx(10125.08, abs=0.5)   # each ward drawn as a load, a shunt and a 0 MW generator behind a line
     assert len(out['busbars']) == len(without['busbars']) and len(out['generators']) == len(without['generators'])
     assert len(out['loads']) == len(without['loads'])
+
+
+def test_the_diagram_s_facts_are_named_by_their_labels(client, quiet):
+    with gzip.open(os.path.join(HERE, 'reference', 'multivoltage.opf_payload.json.gz'), 'rt', encoding='utf-8') as fh:
+        p = json.load(fh)
+    angles = dict(x_l_ohm='1', x_cvar_ohm='-10', thyristor_firing_angle_degree='130', controllable='true',
+                  min_angle_degree='90', max_angle_degree='180')
+    p['900'] = dict(typ='SVC0', name='cell:s', id='s', bus=WARDS[0]['bus'], userFriendlyName='SVC north', set_vm_pu='1.02', **angles)
+    p['901'] = dict(typ='TCSC1', name='cell:t', id='t', busFrom=WARDS[0]['bus'], busTo=WARDS[1]['bus'], userFriendlyName='TCSC east',
+                    set_p_to_mw='5', **angles)
+    p['902'] = dict(typ='SSC2', name='cell:c', id='c', bus=WARDS[1]['bus'], userFriendlyName='SSC west', r_ohm='0', x_ohm='5',
+                    set_vm_pu='1.02', vm_internal_pu='1.02', va_internal_degree='0', controllable='true')
+    with quiet():
+        out = json.loads(client.post('/', json=p).get_data(as_text=True))
+    said = ' '.join(out['warnings'])
+    assert out['total_cost'] == pytest.approx(8084.02, abs=0.5)
+    assert all(label in said for label in ('SVC SVC north', 'TCSC TCSC east', 'SSC SSC west')) and 'cell:' not in said
