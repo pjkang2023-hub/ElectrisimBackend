@@ -18,6 +18,7 @@ import pandapower as pp
 import pandapower.shortcircuit as sc
 
 import sc_current_sources
+from sc_low_voltage import is_low_voltage
 sc_current_sources.install()     # IEC 60909's single-phase share of a current source
 try:
     from arcflash.ieee_1584.cubicle import Cubicle
@@ -193,6 +194,18 @@ def _ieee1584_bus(
     }
 
 
+def _voc_kv(vn_kv: float, lv_tol_percent: int) -> float:
+    """
+    The open-circuit voltage the IEEE 1584-2018 model takes at a bus: up to 1 kV
+    c max x Un, the voltage the bolted current is found with (and ETAP's choice).
+    With Un beside a current at 1.05 x Un the incident energy came out 2.5 to
+    2.9 % below ETAP's at 0.4 kV. Above 1 kV, Un.
+    """
+    if is_low_voltage(vn_kv):
+        return vn_kv * (1.05 if lv_tol_percent == 6 else 1.10)
+    return vn_kv
+
+
 def _clamped_ibf(ibf: float, voc_kv: float) -> Tuple[float, Optional[str]]:
     """The bolted current inside the IEEE 1584-2018 model's range, and why it was moved."""
     lo, hi, kind = (0.5, 106.0, "LV") if voc_kv <= 0.6 else (0.2, 65.0, "MV")
@@ -260,7 +273,7 @@ def arcflash(net, in_data, in_data_full=None):
         the values above for every bus
       lv_tol_percent: 6 (default) or 10 - the LV voltage tolerance that sets
         c max (1.05 or 1.10) for the bolted fault currents, as in the
-        short-circuit study
+        short-circuit study, and for the open-circuit voltage up to 1 kV
     """
     if not _HAS_ARCFLASH:
         return json.dumps({
@@ -359,11 +372,12 @@ def arcflash(net, in_data, in_data_full=None):
             ikss = net.res_bus_sc.at[bus_idx, "ikss_ka"] if bus_idx in net.res_bus_sc.index else None
             if ikss is None or not (float(ikss) > 0):
                 continue
-            voc_kv = float(bus_row["vn_kv"])
-            if voc_kv > 15.0:
+            vn_kv = float(bus_row["vn_kv"])
+            if vn_kv > 15.0:
                 arcs.append((bus_idx, float(ikss), None, None))
-            elif voc_kv >= 0.208:
-                _, gap_b, distance_b, (height_b, width_b, depth_b) = equipment_of(voc_kv)
+            elif vn_kv >= 0.208:
+                _, gap_b, distance_b, (height_b, width_b, depth_b) = equipment_of(vn_kv)
+                voc_kv = _voc_kv(vn_kv, lv_tol_percent)
                 ibf = _clamped_ibf(float(ikss), voc_kv)[0]
                 try:
                     af = _ieee1584_bus(ibf, voc_kv, electrode, gap_b, distance_b, height_b, width_b, depth_b, 0.1, 0.1)
@@ -384,12 +398,12 @@ def arcflash(net, in_data, in_data_full=None):
         if ikss is None or (isinstance(ikss, float) and (math.isnan(ikss) or ikss <= 0)):
             continue
 
-        voc_kv = float(bus_row["vn_kv"])
+        vn_kv = float(bus_row["vn_kv"])
         internal_name = bus_row["name"] if "name" in bus_row.index else str(bus_idx)
         name = _bus_display_name(net, bus_row, bus_idx)
         bus_id = bus_row["id"] if "id" in bus_row.index else str(bus_idx)
 
-        equipment, gap_b, distance_b, (height_b, width_b, depth_b) = equipment_of(voc_kv)
+        equipment, gap_b, distance_b, (height_b, width_b, depth_b) = equipment_of(vn_kv)
         t_bus, t_min_bus, relays = clearing_time_s, clearing_time_min_s, None
         if bus_idx in relay_times:
             t_bus, t_min_bus, relays = relay_times[bus_idx]
@@ -398,7 +412,7 @@ def arcflash(net, in_data, in_data_full=None):
             "name": _clean(name),
             "id": _clean(bus_id),
             "object_id": _clean(internal_name),
-            "vn_kv": _clean(voc_kv),
+            "vn_kv": _clean(vn_kv),
             "ikss_ka": _clean(float(ikss)),
             "electrode_config": electrode,
             "equipment_class": equipment,
@@ -425,11 +439,11 @@ def arcflash(net, in_data, in_data_full=None):
                                 f"- the relays' time does not cover them.")
 
         # Outside IEEE 1584 range: Ralph Lee (>15 kV) or skip/warn (<0.208 kV)
-        if voc_kv > 15.0:
+        if vn_kv > 15.0:
             # Lee has no gap or enclosure.
             entry.update({k: None for k in ("conductor_gap_mm", "enclosure_height_mm",
                                             "enclosure_width_mm", "enclosure_depth_mm")})
-            ie, afb = _ralph_lee(float(ikss), voc_kv, distance_b, t_bus)
+            ie, afb = _ralph_lee(float(ikss), vn_kv, distance_b, t_bus)
             entry.update({
                 "ia_ka": _clean(float(ikss)),  # Ralph Lee uses bolted current
                 "incident_energy_cal_cm2": _clean(ie),
@@ -439,11 +453,11 @@ def arcflash(net, in_data, in_data_full=None):
                 "clearing_time_used_s": t_bus,
                 "note": "Voltage > 15 kV: IEEE 1584-2018 not applicable; Ralph Lee method used.",
             })
-            warnings.append(f"Bus {name}: Ralph Lee method used (V={voc_kv} kV > 15 kV).")
+            warnings.append(f"Bus {name}: Ralph Lee method used (V={vn_kv} kV > 15 kV).")
             results.append(entry)
             continue
 
-        if voc_kv < 0.208:
+        if vn_kv < 0.208:
             entry.update({
                 "ia_ka": None,
                 "incident_energy_cal_cm2": None,
@@ -452,11 +466,13 @@ def arcflash(net, in_data, in_data_full=None):
                 "method": "skipped",
                 "note": "Voltage < 0.208 kV: below IEEE 1584-2018 applicability range.",
             })
-            warnings.append(f"Bus {name}: skipped (V={voc_kv} kV < 0.208 kV).")
+            warnings.append(f"Bus {name}: skipped (V={vn_kv} kV < 0.208 kV).")
             results.append(entry)
             continue
 
         # Clamp Ibf to model ranges with a soft warning (library raises otherwise)
+        voc_kv = _voc_kv(vn_kv, lv_tol_percent)
+        entry["voc_kv"] = voc_kv
         ibf, clamp = _clamped_ibf(float(ikss), voc_kv)
         if clamp:
             warnings.append(f"Bus {name}: {clamp}")
