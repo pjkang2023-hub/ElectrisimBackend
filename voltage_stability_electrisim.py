@@ -470,7 +470,8 @@ def qv_curve(net, params):
     if k == len(points) - 1:
         warnings.append('Q is lowest at the end of the range: widen it to find the true minimum.')
     return {'error': False, 'bus': _names(net)[bus], 'v_pu': [p[0] for p in points], 'q_mvar': [round(p[1], 4) for p in points],
-            'q_min_mvar': round(q_min, 4), 'v_at_q_min_pu': v_crit, 'reactive_margin_mvar': round(-q_min, 4), 'q_limits': q_limits, 'limited': list(limited.values()), 'warnings': warnings}
+            'q_min_mvar': round(q_min, 4), 'v_at_q_min_pu': v_crit, 'reactive_margin_mvar': round(-q_min, 4), 'q_limits': q_limits, 'limited': list(limited.values()),
+            'warnings': warnings + list(getattr(net, 'warnings', []) or [])}
 
 
 def study(net, params):

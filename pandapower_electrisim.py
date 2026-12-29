@@ -32,6 +32,7 @@ import weakref
 import der_electrisim
 import converter_rating
 import limit_check
+import gen_q_limits
 
 from storage_q_capability import resolve_storage_pq, storage_rating_warning
 from sc_fault_location import (
@@ -3458,8 +3459,8 @@ def _electrisim_rectifiers_within_rating(net):
 
 def _electrisim_warn_generator_q(net):
     """
-    The generators the load flow has outside the reactive limits drawn on them (0 / 0 is none drawn), and those past
-    their rating. The load flow holds a generator's voltage whatever reactive power that takes, and said nothing: a
+    The generators the load flow has outside the reactive limits drawn on them (as gen_q_limits reads them), and those
+    past their rating. The load flow holds a generator's voltage whatever reactive power that takes, and said nothing: a
     58.8 MVA machine supplied 2,576 Mvar unremarked. One line for each of the two, the worst first with their buses
     (most are called "Generator"): up to 20 outside their limits, and 5 past their rating, as a large network has
     dozens.
@@ -3481,7 +3482,7 @@ def _electrisim_warn_generator_q(net):
                         if c in gen.columns and pd.notna(gen.at[i, c])), None)
                   for side in ('min_q_mvar', 'max_q_mvar'))
         sn = float(gen.at[i, 'sn_mva']) if 'sn_mva' in gen.columns and pd.notna(gen.at[i, 'sn_mva']) else 0.0
-        if lo is not None and hi is not None and hi > lo:
+        if lo is not None and hi is not None and hi >= lo:
             slack = max(1e-3, 5e-4 * max(abs(lo), abs(hi)))
             if q > hi + slack or q < lo - slack:
                 outside.append((max(q - hi, lo - q), f"{label} gives {q:.4g} Mvar ({lo:.4g} to {hi:.4g} Mvar)"))
@@ -6983,6 +6984,13 @@ def create_other_elements(in_data,net,x, Busbars):
             return 'b'
         return et_lower[0] if et_lower else 'l'
 
+    # Generators' reactive limits, and as the load flow screen sends them, for its warning alone.
+    _gen_q = gen_q_limits.read(in_data)[0]
+    _gen_q_drawn = gen_q_limits.read(in_data, gen_q_limits.DRAWN)[0]
+    _gen_q_note = gen_q_limits.warning(in_data, in_data.get(x))
+    if _gen_q_note:
+        _electrisim_warn(net, _gen_q_note)
+
     _payload_keys = list(in_data.keys())
     _key_pos = {k: i for i, k in enumerate(_payload_keys)}
 
@@ -7400,25 +7408,16 @@ def create_other_elements(in_data,net,x, Busbars):
                 gen_kw['min_p_mw'] = safe_float(in_data[x]['min_p_mw'], 0.0)
             if in_data[x].get('max_p_mw') is not None and str(in_data[x].get('max_p_mw')).lower() not in ('null', 'none', ''):
                 gen_kw['max_p_mw'] = safe_float(in_data[x]['max_p_mw'], safe_float(in_data[x]['p_mw']) * 1.2)
-            # Reactive limits for the OPF, when they form a range: the canvas
-            # stores 0 / 0 for a generator nobody gave limits, and passing that
-            # on would pin it at zero reactive power instead of leaving it free.
-            _q = _electrisim_opf_optional_fields_from_payload(
-                in_data[x], float_keys=('min_q_mvar', 'max_q_mvar'))
-            if 'min_q_mvar' in _q and 'max_q_mvar' in _q and _q['max_q_mvar'] > _q['min_q_mvar']:
-                gen_kw['min_q_mvar'] = _q['min_q_mvar']
-                gen_kw['max_q_mvar'] = _q['max_q_mvar']
+            # Reactive limits; 0 / 0 is none given unless another generator on the bus has some (gen_q_limits).
+            if x in _gen_q:
+                gen_kw['min_q_mvar'], gen_kw['max_q_mvar'] = _gen_q[x]
             pp.create_gen(net, **gen_kw)
             gen_idx = net.gen.index[-1]
             # Its governor's droop R (p.u. on its rated MVA), from its Dynamics tab as ANDES reads it:
             # islanded with grid-forming PCS, it takes its share of the imbalance by it.
             net.gen.at[gen_idx, 'electrisim_gov_r'] = _electrisim_governor_droop(in_data[x])
-            # Its reactive limits as drawn, which the load flow screen sends for the warning alone.
-            _q = _electrisim_opf_optional_fields_from_payload(
-                in_data[x], float_keys=('drawn_min_q_mvar', 'drawn_max_q_mvar'))
-            for _c in ('drawn_min_q_mvar', 'drawn_max_q_mvar'):
-                if _c in _q:
-                    net.gen.at[gen_idx, f'electrisim_{_c}'] = _q[_c]
+            for _c, _v in zip(gen_q_limits.DRAWN, _gen_q_drawn.get(x, ())):
+                net.gen.at[gen_idx, f'electrisim_{_c}'] = _v
             ansi_mt = in_data[x].get('ansi_machine_type')
             if ansi_mt and str(ansi_mt).strip().lower() not in ('', 'none', 'null'):
                 if 'ansi_machine_type' not in net.gen.columns:
