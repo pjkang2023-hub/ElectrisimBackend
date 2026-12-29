@@ -12,6 +12,7 @@ import pf_trafo_charging
 pf_trafo_charging.install()      # a negative i0_percent is charging, not magnetising current
 import pf_q_limits
 pf_q_limits.install()            # a generator comes off a reactive limit it need not be at
+import opf_equivalents
 import opf_wider_start
 opf_wider_start.install()        # two more starts for an AC OPF the usual ones do not solve
 import sc_low_voltage
@@ -13523,6 +13524,7 @@ def optimalPowerFlow(net, opf_params):
             net, _as_calculate_voltage_angles(opf_params.get('calculate_voltage_angles', 'auto')))
         init = opf_params.get('init', 'pf')
         _electrisim_set_aside_dc_network(net, 'Optimal power flow', keep_ac_draw=True)
+        opf_parts = opf_equivalents.replace_unmodelled(net, _electrisim_warn)
         delta = float(opf_params.get('delta', 1e-8))
         trafo_model = opf_params.get('trafo_model', 't')
         trafo_loading = opf_params.get('trafo_loading', 'current')
@@ -14174,6 +14176,7 @@ def optimalPowerFlow(net, opf_params):
         staticgeneratorsList = list()
         dclinesList = list()
         
+        opf_equivalents.drop_parts(net, opf_parts)
         # Process bus results with OPF-specific data
         for index, row in net.res_bus.iterrows():
             try:
