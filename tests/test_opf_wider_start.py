@@ -1,7 +1,8 @@
 """
-The start an AC OPF gets after the usual ones have failed (opf_wider_start.py).
+The starts an AC OPF gets after the usual ones have failed (opf_wider_start.py).
 
-The request is the Icelandic network with its series capacitor merged into the next line, captured for the ETAP
+CIGRE HV and the multivoltage example are templates whose transformers turn the voltage by 30 and 150 degrees; they
+solved only with those shifts left out. The third request is the Icelandic network with its series capacitor merged into the next line, captured for the ETAP
 comparison (electrisim-bench). From the load flow and from the middle of the limits the solver stops short on it at
 an upper voltage limit of 1.1 pu; at 1.099 it solves, so there is a solution.
 """
@@ -28,9 +29,13 @@ def starts(monkeypatch):
     return seen
 
 
-def _iceland():
-    with gzip.open(os.path.join(HERE, 'reference', 'iceland_merged.opf_payload.json.gz'), 'rt', encoding='utf-8') as fh:
+def _saved(name):
+    with gzip.open(os.path.join(HERE, 'reference', name + '.opf_payload.json.gz'), 'rt', encoding='utf-8') as fh:
         return json.load(fh)
+
+
+def _iceland():
+    return _saved('iceland_merged')
 
 
 def _rows(p, typ):
@@ -42,13 +47,8 @@ def _post(client, quiet, p):
         return json.loads(client.post('/', json=p).get_data(as_text=True))
 
 
-def test_iceland_solves_inside_its_limits(client, quiet, starts):
-    p = _iceland()
-    out = _post(client, quiet, p)
-    assert not out.get('error'), out
-    assert starts == [1]
-    assert out['total_cost'] == pytest.approx(7183.89, abs=0.01)
-    limits = {v['name']: (float(v.get('min_vm_pu') or 0.9), float(v.get('max_vm_pu') or 1.1)) for v in _rows(p, 'Bus')}
+def _inside_voltage_limits(p, out):
+    limits = {v['name']: (float(v.get('min_vm_pu') or 0.8), float(v.get('max_vm_pu') or 1.2)) for v in _rows(p, 'Bus')}
     checked = 0
     for b in out['busbars']:
         name = b['name'] if b['name'] in limits else 'cell:' + str(b.get('id'))
@@ -57,6 +57,36 @@ def test_iceland_solves_inside_its_limits(client, quiet, starts):
             assert low - 1e-4 <= b['vm_pu'] <= high + 1e-4, b
             checked += 1
     assert checked == len(limits)
+
+
+@pytest.mark.parametrize('name, cost', [('cigre_hv', 69841.10), ('multivoltage', 8084.02)])
+def test_transformer_phase_shifts_in_the_start(client, quiet, starts, name, cost):
+    p = _saved(name)
+    out = _post(client, quiet, p)
+    assert not out.get('error'), out
+    assert not starts                                          # solved before the wider limits were needed
+    assert out['total_cost'] == pytest.approx(cost, abs=0.01)
+    _inside_voltage_limits(p, out)
+
+
+def test_iceland_solves_inside_its_limits(client, quiet, starts):
+    p = _iceland()
+    out = _post(client, quiet, p)
+    assert not out.get('error'), out
+    assert starts == [1]
+    assert out['total_cost'] == pytest.approx(7183.89, abs=0.01)
+    _inside_voltage_limits(p, out)
+
+
+def test_angles_follow_the_shifts():
+    """Grid at 10 deg, a 150 deg transformer, a line, a 30 deg one drawn towards the grid, one out of service."""
+    import numpy as np
+    bus, branch = np.zeros((6, 9)), np.zeros((5, 11))
+    bus[0, opf_wider_start.BUS_TYPE], bus[0, opf_wider_start.VA] = opf_wider_start.REF, 10
+    for row, (f, t, shift, on) in zip(branch, [(0, 1, 150, 1), (1, 2, 0, 1), (3, 2, 30, 1), (0, 4, 30, 0), (3, 5, 330, 1)]):
+        row[[opf_wider_start.F_BUS, opf_wider_start.T_BUS, opf_wider_start.SHIFT, opf_wider_start.BR_STATUS]] = f, t, shift, on
+    angles = np.degrees(opf_wider_start._shifted_angles(bus, branch))
+    assert angles == pytest.approx([10, -140, -140, -110, 10, -80])
 
 
 def test_same_solution_as_a_neighbouring_limit(client, quiet, starts):
@@ -89,9 +119,14 @@ def test_only_the_start_differs():
         return {'eflag': len(calls) != 2, 'x': np.array([9.0, 9.0])}
     pips = opf_wider_start._pips(solver)
     opf_wider_start._state.voltages = slice(1, 2)
+    opf_wider_start._state.angles, opf_wider_start._state.turned = slice(0, 1), np.array([0.5])
     given = (None, np.zeros(2), None, None, None, np.array([0.0, 0.9]), np.array([5.0, 1.1]))
     pips(*given)
     assert calls == [([0, 0], [0, 0.9], [5, 1.1])]
+    calls.clear()
+    with opf_wider_start.phase_start():
+        pips(*given)
+    assert calls == [([0.5, 0], [0, 0.9], [5, 1.1])]
     calls.clear()
     with opf_wider_start.wider_start():                        # the second solve fails: on to the next width
         assert pips(*given)['eflag']

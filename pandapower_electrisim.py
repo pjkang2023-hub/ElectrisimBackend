@@ -13,7 +13,7 @@ pf_trafo_charging.install()      # a negative i0_percent is charging, not magnet
 import pf_q_limits
 pf_q_limits.install()            # a generator comes off a reactive limit it need not be at
 import opf_wider_start
-opf_wider_start.install()        # a last start for an AC OPF the usual ones do not solve
+opf_wider_start.install()        # two more starts for an AC OPF the usual ones do not solve
 import sc_low_voltage
 sc_low_voltage.install()         # IEC 60909 counts 1 kV itself as low voltage
 import pandapower.plotting as plt
@@ -13914,8 +13914,8 @@ def optimalPowerFlow(net, opf_params):
         from pandapower.auxiliary import OPFNotConverged as _OPFNotConverged
 
         def _run_opf_once(use_init, use_numba, verbose_solver):
-            if use_init == 'wider':
-                with opf_wider_start.wider_start():
+            if use_init in ('phase', 'wider'):
+                with getattr(opf_wider_start, use_init + '_start')():
                     return _run_opf_once('flat', use_numba, verbose_solver)
             if opf_type == 'ac':
                 pp.runopp(
@@ -13956,6 +13956,8 @@ def optimalPowerFlow(net, opf_params):
                 _push('flat', numba)
             if numba:
                 _push('flat', False)
+            if calculate_voltage_angles and opf_wider_start.has_phase_shift(net):
+                _push('phase', numba)
             _push('wider', numba)
 
         buf = None
@@ -14016,7 +14018,7 @@ def optimalPowerFlow(net, opf_params):
             exc_text += (
                 "\n\nTips:\n"
                 "• The backend already retries AC OPF with **init=flat** (and **numba off** if needed) after a "
-                "failed **pf** start, then from a solution with slightly wider voltage limits — if you still see this, try **Polynomial** costs if you use piecewise linear.\n"
+                "failed **pf** start, then with the transformers' phase shifts in the starting angles, then from a solution with slightly wider voltage limits — if you still see this, try **Polynomial** costs if you use piecewise linear.\n"
                 "• Manually set **Initialization = flat** in the OPF dialog if you want to skip the first attempt.\n"
                 "• Ensure generators have sensible **min/max active power** (per-unit voltage setpoints near 1.0)."
             )
