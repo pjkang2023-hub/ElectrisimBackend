@@ -3086,11 +3086,13 @@ def _lee(row, distance_mm, t_s=0.2):
     return k / distance_mm ** 2 / 4.184, math.sqrt(k / 5.0)
 
 
-def _ieee1584(row, gap, distance, enclosure, t_s=0.2):
+def _ieee1584(row, gap, distance, enclosure, t_s=0.2, c_max=1.05):
+    """The open-circuit voltage is c max x Un up to 1 kV, as the bolted current's, and Un above."""
     from arcflash.ieee_1584.calculation import Calculation
     from arcflash.ieee_1584.cubicle import Cubicle
     from arcflash.ieee_1584.units import kA, kV, mm, ms, cal_per_sq_cm
-    cubicle = Cubicle(V_oc=row['vn_kv'] * kV, EC='VCB', G=gap * mm, D=distance * mm,
+    voc = row['vn_kv'] * (c_max if row['vn_kv'] <= 1 else 1)
+    cubicle = Cubicle(V_oc=voc * kV, EC='VCB', G=gap * mm, D=distance * mm,
                       height=enclosure[0] * mm, width=enclosure[1] * mm, depth=enclosure[2] * mm)
     energies = []
     for variation in ('full', 'reduced'):
@@ -3134,8 +3136,8 @@ def test_arc_flash_by_voltage_class(client, quiet, grid):
     else:
         assert rows['20 kV substation']['incident_energy_cal_cm2'] == pytest.approx(24.93, abs=0.01)
         assert rows['20 kV substation']['ppe_category'] == '3'
-        # 30.21 kA bolted at the 6 % LV tolerance (6.50 at pandapower's 10 %).
-        assert rows['LV network A']['incident_energy_cal_cm2'] == pytest.approx(6.48, abs=0.01)
+        # 30.21 kA bolted at the 6 % LV tolerance, 0.42 kV (6.48 at 0.4 kV).
+        assert rows['LV network A']['incident_energy_cal_cm2'] == pytest.approx(6.65, abs=0.01)
         assert rows['110 kV supply']['ppe_category'] == 'Dangerous'
 
 
@@ -3158,6 +3160,37 @@ def test_arc_flash_bolted_currents_take_the_lv_tolerance(client, quiet, grid, lv
             for i, b in enumerate(spec['buses'])}
     for name, row in rows.items():
         assert row['ikss_ka'] == pytest.approx(want[name], rel=1e-9), name
+
+
+@pytest.mark.parametrize('kv, tol, voc', [(0.4, 6, 0.42), (0.4, 10, 0.44), (1.0, 6, 1.05), (1.001, 6, 1.001), (10.0, 10, 10.0)])
+def test_arc_flash_open_circuit_voltage(quiet, kv, tol, voc):
+    """
+    Up to 1 kV the arc's voltage is c max x Un, as the bolted current's and
+    ETAP's: with Un ETAP's incident energy was 2.5 to 2.9 % higher at 0.4 kV
+    (benchmark, 23 Dec 2026). The equipment and the method go by Un.
+    """
+    import arcflash_electrisim
+    net = pp.create_empty_network()
+    pp.create_ext_grid(net, pp.create_bus(net, kv, name='B'), s_sc_max_mva=30 * kv * 1.7, rx_max=0.1)
+    with quiet():
+        result = json.loads(arcflash_electrisim.arcflash(net, {'lv_tol_percent': tol}))
+    row, = result['arc_flash']
+    assert row['voc_kv'] == pytest.approx(voc, rel=1e-12) and row['vn_kv'] == kv
+    enclosure = tuple(row[f'enclosure_{d}_mm'] for d in ('height', 'width', 'depth'))
+    assert row['incident_energy_cal_cm2'] == pytest.approx(
+        _ieee1584(row, row['conductor_gap_mm'], row['working_distance_mm'], enclosure, c_max=1.05 if tol == 6 else 1.1), rel=1e-6)
+
+
+def test_arc_flash_equipment_goes_by_the_nominal_voltage(quiet):
+    """0.6 kV gear at 0.63 kV is LV switchgear still; a 0.2 kV bus stays below the standard's range."""
+    import arcflash_electrisim
+    net = pp.create_empty_network()
+    for kv in (0.6, 0.2):
+        pp.create_ext_grid(net, pp.create_bus(net, kv, name=f'{kv}'), s_sc_max_mva=20, rx_max=0.1)
+    with quiet():
+        rows = {r['name']: r for r in json.loads(arcflash_electrisim.arcflash(net, {}))['arc_flash']}
+    assert rows['0.6']['equipment_class'] == 'LV switchgear' and rows['0.6']['voc_kv'] == pytest.approx(0.63)
+    assert rows['0.2']['method'] == 'skipped'
 
 
 def test_arc_flash_takes_the_short_circuit_studys_sgen_k(quiet):

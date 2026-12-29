@@ -355,8 +355,8 @@ def test_dc_bus_fault_on_a_quadrant(client, quiet, x_afe, afe_ka, total_ka):
 
 def test_arc_flash_by_voltage_class(client, quiet):
     """
-    0.2 s clearing: the 505 V grid side, 68 kA bolted, 12.8 cal/cm2 (PPE 3); the
-    505 V load side, inverter-fed, 3.9 cal/cm2; the backbone, by Ralph Lee at its
+    0.2 s clearing: the 505 V grid side, 68 kA bolted, 13.2 cal/cm2 (PPE 3); the
+    505 V load side, inverter-fed, 4.0 cal/cm2; the backbone, by Ralph Lee at its
     0.24 kA, about 1 cal/cm2.
     """
     out, _, _ = _drawn_study(client, quiet, {
@@ -367,7 +367,7 @@ def test_arc_flash_by_voltage_class(client, quiet):
     rows = {r['name']: r for r in out['arc_flash']}
     for b in (1, 2, 3):
         g = rows[f'Block {b} 505 V grid side']
-        assert g['incident_energy_cal_cm2'] == pytest.approx(12.8, abs=0.2) and str(g['ppe_category']) == '3'
+        assert g['incident_energy_cal_cm2'] == pytest.approx(13.23, abs=0.1) and str(g['ppe_category']) == '3'
         assert 3.5 < rows[f'Block {b} 505 V load side']['incident_energy_cal_cm2'] < 4.5
         assert rows[f'Load backbone {b}']['incident_energy_cal_cm2'] < 1.5
 
@@ -843,14 +843,14 @@ def test_arc_flash_cleared_by_the_relays(client, quiet):
     """
     Each bus's arc cleared by the spec's relays at its arcing current, plus
     the breaker's 0.05 s. The 505 V grid side: T1 LV's I>> sees the arc's
-    31 kA (27 kA reduced) and takes it in 0.1 s - 6.4 cal/cm2, PPE 2. A
+    31 kA (27 kA reduced) and takes it in 0.1 s - 6.6 cal/cm2, PPE 2. A
     backbone arc: the inverters' 27s on every T2 LV breaker part it from
     them at 0.55 s (Ralph Lee, 2.8 cal/cm2); a hall's, its feeder breaker at
     0.15 s - and since Phase 36 the backbone's arcs are its switchboards'
     bus differential's, 0.05 s. The 505 V load side: its own grid-forming inverters feed it, and
     no breaker parts them from the bus; the T2 LV breaker's arc-flash
     detection (Phase 35) sees the arc's light and the backbone's 10.9 kA,
-    trips in 0.01 s and blocks them - 0.06 s, 1.2 cal/cm2, PPE 0. The
+    trips in 0.01 s and blocks them - 0.06 s, 1.2 cal/cm2, at PPE 0's limit. The
     utility's breaker at the POI is not on the diagram.
     """
     rows, warnings = _arc_by_relays(client, quiet)
@@ -859,7 +859,7 @@ def test_arc_flash_cleared_by_the_relays(client, quiet):
         assert g['clearing_relays'] == [f'Block {b} T1 LV breaker']
         assert g['relay_time_s'] == pytest.approx(0.05) and g['relay_time_min_s'] == pytest.approx(0.05)
         assert g['clearing_time_used_s'] == pytest.approx(0.1)
-        assert g['incident_energy_cal_cm2'] == pytest.approx(6.4, abs=0.1) and str(g['ppe_category']) == '2'
+        assert g['incident_energy_cal_cm2'] == pytest.approx(6.61, abs=0.05) and str(g['ppe_category']) == '2'
         assert 20 < g['relay_fault_min_ka'] < g['relay_fault_ka'] < g['ikss_ka']
         bb = rows[f'Load backbone {b}']
         assert f'Block {b} T2 HV breaker' in bb['clearing_relays'] and bb['relay_time_s'] == pytest.approx(0.05)
@@ -871,7 +871,8 @@ def test_arc_flash_cleared_by_the_relays(client, quiet):
         assert ld['clearing_relays'] == [f'Block {b} T2 LV breaker'] and ld['inverters_blocked']
         assert ld['relay_time_s'] == pytest.approx(0.01) and ld['relay_time_min_s'] == pytest.approx(0.01)
         assert ld['clearing_time_used_s'] == pytest.approx(0.06)
-        assert ld['incident_energy_cal_cm2'] == pytest.approx(1.2, abs=0.05) and str(ld['ppe_category']) == '0'
+        assert ld['incident_energy_cal_cm2'] == pytest.approx(1.212 if b == 1 else 1.190, abs=0.005)
+        assert str(ld['ppe_category']) == ('1' if b == 1 else '0')              # the limit is 1.2
     assert rows['Utility 34.5 kV POI']['grid_on_bus'] and rows['Utility 34.5 kV POI']['clearing_time_used_s'] == 2.0
     assert [w for w in warnings if 'feeds its arc' in w] == [
         'Bus Utility 34.5 kV POI: a grid, machine or grid-forming inverter on the bus feeds its arc, no relay '
@@ -882,7 +883,7 @@ def test_without_arc_detection_the_load_sides_arc_burns_on(client, quiet):
     """
     The T2 LV breakers without their arc-flash detection: the load side's own
     inverters feed its arc and no relay parts them from the bus - IEEE 1584's
-    2 s, 39 cal/cm2, PPE 4. Their 27 does not see it either: the arc holds the
+    2 s, 40 cal/cm2, PPE 4's limit: Block 1's just past it. Their 27 does not see it either: the arc holds the
     bus near 0.7 pu.
     """
     rows, warnings = _arc_by_relays(client, quiet, lambda n: {'arc_t_s': '0'} if ' T2 LV ' in n else None)
@@ -890,7 +891,8 @@ def test_without_arc_detection_the_load_sides_arc_burns_on(client, quiet):
         ld = rows[f'Block {b} 505 V load side']
         assert ld['grid_on_bus'] and ld['relay_time_s'] is None and ld['clearing_time_used_s'] == 2.0
         assert len(ld['inverter_sources']) == 4 and not ld['inverters_blocked']
-        assert 38.5 < ld['incident_energy_cal_cm2'] < 40 and str(ld['ppe_category']) == '4'
+        assert ld['incident_energy_cal_cm2'] == pytest.approx(40.39 if b == 1 else 39.67, abs=0.1)
+        assert str(ld['ppe_category']) == ('Dangerous' if b == 1 else '4')      # the limit is 40
     assert sum('feeds its arc, no relay parting it' in w for w in warnings) == 4
 
 
@@ -922,14 +924,14 @@ def test_arc_detection_sees_only_its_own_switchboard(client, quiet):
 def test_without_the_instantaneous_the_grid_side_arc_lasts_half_a_second(client, quiet):
     """
     T1 LV's overcurrent without I>>: the grid side's arc lasts the I> stage's
-    0.5 s plus the breaker's - 35 cal/cm2, PPE 4. The 0.2 s the voltage-class
-    study assumed (12.8 cal/cm2) was not the relays'.
+    0.5 s plus the breaker's - 36 cal/cm2, PPE 4. The 0.2 s the voltage-class
+    study assumed (13.2 cal/cm2) was not the relays'.
     """
     rows, _ = _arc_by_relays(client, quiet, lambda n: {'I_gg_a': '0'} if ' T1 LV ' in n else None)
     for b in (1, 2, 3):
         g = rows[f'Block {b} 505 V grid side']
         assert g['relay_time_s'] == pytest.approx(0.5) and g['clearing_time_used_s'] == pytest.approx(0.55)
-        assert g['incident_energy_cal_cm2'] == pytest.approx(35.2, abs=0.2) and str(g['ppe_category']) == '4'
+        assert g['incident_energy_cal_cm2'] == pytest.approx(36.37, abs=0.1) and str(g['ppe_category']) == '4'
 
 
 def test_utility_side_overcurrent_grades(client, quiet):
@@ -2115,10 +2117,9 @@ def test_nine_blocks_protection_holds(client, quiet, fault):
 def test_nine_blocks_arc_flash_by_the_relays(client, quiet):
     """
     Arc flash with the relays clearing, on the nine blocks. The 505 V grid
-    side is the reference's (T1 LV's I>>, 6.4 cal/cm2, PPE 2). The 505 V load
+    side is the reference's (T1 LV's I>>, 6.6 cal/cm2, PPE 2). The 505 V load
     side's 48 kA arc, three times the reference's, is still parted by its
-    arc-flash detection in 0.06 s: 3.2 cal/cm2, PPE 1 (the reference's 1.2,
-    PPE 0). The backbone's arcs, 0.72 kA, cleared by 87B in 0.1 s - 1.5
+    arc-flash detection in 0.06 s: 3.3 cal/cm2, PPE 1 (the reference's 1.2). The backbone's arcs, 0.72 kA, cleared by 87B in 0.1 s - 1.5
     cal/cm2; a hall's by its feeder in 0.15 s - 2.3 cal/cm2. Every bus stays
     within PPE 2.
     """
@@ -2131,11 +2132,11 @@ def test_nine_blocks_arc_flash_by_the_relays(client, quiet):
     rows = {r['name']: r for r in out['arc_flash']}
     for n in range(1, 10):
         g = rows[f'Block {n} 505 V grid side']
-        assert g['incident_energy_cal_cm2'] == pytest.approx(6.4, abs=0.1) and str(g['ppe_category']) == '2'
+        assert g['incident_energy_cal_cm2'] == pytest.approx(6.61, abs=0.05) and str(g['ppe_category']) == '2'
         ld = rows[f'Block {n} 505 V load side']
         assert ld['clearing_relays'] == [f'Block {n} T2 LV breaker'] and ld['clearing_time_used_s'] == pytest.approx(0.06)
         assert ld['ikss_ka'] == pytest.approx(48.3, abs=1.0)
-        assert ld['incident_energy_cal_cm2'] == pytest.approx(3.17, abs=0.1) and str(ld['ppe_category']) == '1'
+        assert ld['incident_energy_cal_cm2'] == pytest.approx(3.26, abs=0.05) and str(ld['ppe_category']) == '1'
         bb = rows[f'Load backbone {n}']
         assert bb['clearing_time_used_s'] == pytest.approx(0.1) and bb['incident_energy_cal_cm2'] == pytest.approx(1.53, abs=0.05)
         h = rows[f'Hall {n} 34.5 kV']
