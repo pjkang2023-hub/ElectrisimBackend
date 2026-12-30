@@ -11,13 +11,11 @@ ground voltage of a bus with no other ground and drove its zero sequence to
 ones at 0 pu, and the harmonic analysis failed with a server error. Nor did
 OpenDSS have the converters - 49 MW of data halls behind SSTs and rectifiers.
 
-The oracle is pandapower's load flow of the same payload with its external
-grid behind the short-circuit impedance OpenDSS feeds the grid through,
-worked out here from the grid's s_sc_max_mva and rx_max.
+The oracle is pandapower's load flow of the same payload. OpenDSS feeds the
+grid through its short-circuit impedance and brings the external grid's bus
+to the voltage set on it, the gas turbines holding theirs.
 """
-import copy
 import json
-import math
 import os
 
 import pytest
@@ -63,23 +61,6 @@ def _post(client, quiet, payload):
 
 def _elements(payload, prefix):
     return [v for v in payload.values() if isinstance(v, dict) and str(v.get('typ', '')).startswith(prefix)]
-
-
-def _behind_its_impedance(payload):
-    """The payload with its external grid behind its Thevenin impedance, as OpenDSS has it."""
-    payload = copy.deepcopy(payload)
-    (grid,) = _elements(payload, 'External Grid')
-    (bus,) = [v for v in payload.values() if isinstance(v, dict) and v.get('name') == grid['bus']]
-    vn, s_sc, rx = float(bus['vn_kv']), float(grid['s_sc_max_mva']), float(grid['rx_max'])
-    z = vn ** 2 / s_sc
-    x = z / math.hypot(1.0, rx)
-    z_base = vn ** 2 / 100.0
-    payload['oracle_source'] = {'typ': 'Bus', 'name': 'oracle_source', 'id': 'oracle_source', 'vn_kv': str(vn)}
-    payload['oracle_z'] = {'typ': 'Impedance', 'name': 'oracle_z', 'id': 'oracle_z', 'busFrom': 'oracle_source',
-                           'busTo': grid['bus'], 'rft_pu': rx * x / z_base, 'xft_pu': x / z_base,
-                           'sn_mva': 100.0, 'in_service': True}
-    grid['bus'] = 'oracle_source'
-    return payload
 
 
 @pytest.fixture(scope='module')
@@ -139,21 +120,19 @@ def test_opendss_leaves_the_dc_buses_out_of_the_ac_results(opendss_result):
         assert converter in warning
 
 
-def test_opendss_matches_pandapower_with_the_grid_behind_its_impedance(client, quiet, opendss_result):
+def test_opendss_matches_pandapower_with_the_grid_at_its_set_voltage(client, quiet, opendss_result):
     """
-    Every bus within 0.5 % of pandapower's load flow of the same payload, the
-    grid behind the impedance OpenDSS feeds it through, and the utility
-    supplying the same power. The data halls' SSTs and rectifiers and the PV,
+    Every bus within 0.5 % of pandapower's load flow of the same payload, and
+    the utility supplying the same power; the grid's bus was 0.01 pu low. The data halls' SSTs and rectifiers and the PV,
     SOFC and BESS PCS are in OpenDSS as the loads and sources their AC sides
     are; without them OpenDSS exported 4 MW where pandapower imports 23.5.
     """
-    want = _post(client, quiet, _behind_its_impedance(_campus()))
+    want = _post(client, quiet, _campus())
     assert not want.get('error'), want.get('error')
     want_vm = {b['name']: float(b['vm_pu']) for b in want['busbars']}
     differ = [f"{b['name']}: {b['vm_pu']:.5f} pu in OpenDSS, {want_vm[b['name']]:.5f} in pandapower"
               for b in opendss_result['busbars'] if abs(b['vm_pu'] - want_vm[b['name']]) > VM_TOL]
     assert not differ, '\n'.join(differ)
-    # pandapower's grid row is at the source, behind the impedance's 0.12 MW of losses.
     (got_grid,), (want_grid,) = opendss_result['externalgrids'], want['externalgrids']
     assert got_grid['p_mw'] == pytest.approx(want_grid['p_mw'], abs=0.25)
 
