@@ -689,10 +689,18 @@ class GridFormingVsc(Vsc):
         i_o = (self.i_ph0 - 1j * self.w0 * self.c_f * self.v_ph0) * np.exp(-1j * self.th_e)
         self.v_loop.update(int_d=(1.0 - ff_gain) * float(i_o.real), int_q=(1.0 - ff_gain) * float(i_o.imag))
 
+    def _park_v(self, v, theta):
+        """
+        Its bus's voltages in its frame. Sampled, they are a mean over the sample, half a sample behind theta: at
+        theta itself its current limit's |e - v| was out by w t_sample / 2 of v, across a reactor of 0.15 pu some
+        0.1 pu of current.
+        """
+        return park(v, theta if self.t_sample is None else theta - 0.5 * self.w_gf * self.t_sample)
+
     def _voltage_loop(self, state, theta, v, i, e_mag, v_dc, dt):
         loop = self.v_loop
         w = self.w_gf
-        v_d, v_q = park(v, theta)
+        v_d, v_q = self._park_v(v, theta)
         i_d, i_q = park(i, theta)
         i_c = np.array([state.i_rl[k] for k in self.k_cf])
         io_d, io_q = park(i - i_c, theta)
@@ -816,7 +824,7 @@ class GridFormingVsc(Vsc):
         # sample's scaling set, and would chase).
         i_d, i_q = park(i, theta)
         i_mag = math.hypot(i_d, i_q)
-        v_d, v_q = park(v, theta)
+        v_d, v_q = self._park_v(v, theta)
         if self.v_ramp is not None and t_s > 0.1 * self.v_ramp[0]:
             # Its terminal against the ramp's own line: how far below it saturating cores pull it, and when.
             t_r, to = self.v_ramp
