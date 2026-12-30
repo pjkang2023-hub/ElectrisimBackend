@@ -13,6 +13,7 @@ pf_trafo_charging.install()      # a negative i0_percent is charging, not magnet
 import pf_q_limits
 pf_q_limits.install()            # a generator comes off a reactive limit it need not be at
 import opf_equivalents
+import opf_zip_loads
 import opf_wider_start
 opf_wider_start.install()        # two more starts for an AC OPF the usual ones do not solve
 import sc_low_voltage
@@ -13931,7 +13932,7 @@ def optimalPowerFlow(net, opf_params):
                 with getattr(opf_wider_start, use_init + '_start')():
                     return _run_opf_once('flat', use_numba, verbose_solver)
             if opf_type == 'ac':
-                pp.runopp(
+                opf_zip_loads.solve(net, lambda: pp.runopp(
                     net,
                     verbose=verbose_solver,
                     suppress_warnings=not verbose_solver,
@@ -13942,7 +13943,7 @@ def optimalPowerFlow(net, opf_params):
                     calculate_voltage_angles=calculate_voltage_angles,
                     init=use_init,
                     numba=use_numba,
-                )
+                ), _electrisim_warn)
             else:
                 pp.rundcopp(
                     net,
