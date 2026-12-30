@@ -18,7 +18,8 @@ function simscape_emt_vsc_benchmark(which)
 %                comparing its reference with a triangular carrier - exact
 %                switching instants - the controller sampling at the
 %                carrier's peaks and valleys, its voltages and DC load
-%                current averaged since its last sample. The AC side's star
+%                current averaged since its last sample, the voltages taken at
+%                the angle of their sample's middle. The AC side's star
 %                point floats, held by r_bias to the DC negative pole.
 %                Writes emt_vsc_switching.csv.
 % Each CSV: the DC link's voltage, the power into the AC bus, phase a's
@@ -340,7 +341,8 @@ if strcmp(model, 'switching')
     '% Its voltages and DC load current: their mean since its last sample (u holds their integrals).'
     'I_now = [u(1:3); u(7); u(8)];'
     'mean_ = (I_now - I_prev) / dt; I_prev = I_now;'
-    'v = mean_(1:3); i = u(4:6); v_dc = mean_(4); i_load = mean_(5);'};
+    'v = mean_(1:3); i = u(4:6); v_dc = mean_(4); i_load = mean_(5);'
+    'back = 0.5 * w * dt;  % a mean over the sample: the voltage half a sample back'};
     output = {
     '% Its legs'' references: min-max zero-sequence injection, within the carrier.'
     'm = e / max(0.5 * v_dc, 1);'
@@ -350,7 +352,7 @@ else
     e0 = real(s.Ec * exp(-1i * (0:2) * 2 * pi / 3));
     c.y0 = sprintf('[%.17g; %.17g; %.17g; %.17g]', [e0, s.i_dc]);
     first = {};
-    measure = {'v = u(1:3); i = u(4:6); v_dc = u(7); i_load = u(8);'};
+    measure = {'v = u(1:3); i = u(4:6); v_dc = u(7); i_load = u(8); back = 0;'};
     output = {'y = [e; -sum(e .* i) / max(v_dc, 1)];'};
 end
 lines = [{
@@ -372,7 +374,8 @@ lines = [{
 }; measure(:); {
 'theta = th + w * dt;'
 'a = theta - [0; 2; 4] * pi / 3;'
-'v_d = 2 / 3 * sum(v .* cos(a)); v_q = -2 / 3 * sum(v .* sin(a));'
+'av = a - back;'
+'v_d = 2 / 3 * sum(v .* cos(av)); v_q = -2 / 3 * sum(v .* sin(av));'
 'i_d = 2 / 3 * sum(i .* cos(a)); i_q = -2 / 3 * sum(i .* sin(a));'
 'int_pll = int_pll + C_ki_pll * v_q * dt;'
 'w = C_w0 + C_kp_pll * v_q + int_pll;'

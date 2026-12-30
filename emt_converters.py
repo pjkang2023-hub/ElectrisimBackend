@@ -491,9 +491,11 @@ class Vsc:
             t_s, dt = self.t_next, self.t_sample                 # its sample, on its own clock
         else:
             t_s, dt = t, elapsed
-        # Measured at the angle of their own time; the PLL then moves it on.
+        # Measured at the angle of their own time - its currents now, its voltages, a mean over the sample,
+        # half a sample back; the PLL then moves it on. Both at the same angle set the PLL that half sample
+        # behind, and the converter drew P tan(w t_sample / 2) of reactive power it did not see.
         theta = self.theta + self.w * dt
-        v_d, v_q = park(v, theta)
+        v_d, v_q = park(v, theta if self.t_sample is None else theta - 0.5 * self.w * dt)
         i_d, i_q = park(i, theta)
         self.int_pll += self.ki_pll * v_q * dt
         self.w = self.w0 + self.kp_pll * v_q + self.int_pll
