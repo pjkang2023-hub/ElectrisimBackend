@@ -12,6 +12,7 @@ import pf_trafo_charging
 pf_trafo_charging.install()      # a negative i0_percent is charging, not magnetising current
 import pf_q_limits
 pf_q_limits.install()            # a generator comes off a reactive limit it need not be at
+import opf_equivalents
 import opf_wider_start
 opf_wider_start.install()        # two more starts for an AC OPF the usual ones do not solve
 import sc_low_voltage
@@ -2514,6 +2515,14 @@ def _electrisim_dc_loads_none_solve(net, rows, runpp):
     finally:
         for i, p in kept.items():
             ld.at[i, 'p_dc_mw'] = p
+
+
+def _electrisim_keep_label(net, element):
+    """The element's own label, for the results and warnings that name it."""
+    if element.get('userFriendlyName'):
+        if not hasattr(net, 'user_friendly_names'):
+            net.user_friendly_names = {}
+        net.user_friendly_names[element['name']] = element['userFriendlyName']
 
 
 def _electrisim_warn(net, message):
@@ -8024,6 +8033,7 @@ def create_other_elements(in_data,net,x, Busbars):
             if 'in_service' in in_data[x]:
                 in_service = bool(in_data[x]['in_service']) if isinstance(in_data[x]['in_service'], bool) else (in_data[x]['in_service'] == 'true' or in_data[x]['in_service'] == True)
             pp.create_svc(net, bus=bus_idx, name=in_data[x]['name'], id=in_data[x]['id'], x_l_ohm=in_data[x]['x_l_ohm'], x_cvar_ohm=in_data[x]['x_cvar_ohm'], set_vm_pu=in_data[x]['set_vm_pu'], thyristor_firing_angle_degree=in_data[x]['thyristor_firing_angle_degree'], controllable=in_data[x]['controllable'], min_angle_degree=in_data[x]['min_angle_degree'], max_angle_degree=in_data[x]['max_angle_degree'], in_service=in_service)
+            _electrisim_keep_label(net, in_data[x])
          
         if (in_data[x]['typ'].startswith("TCSC")):
             from_bus_idx = Busbars.get(in_data[x]['busFrom'])
@@ -8037,6 +8047,7 @@ def create_other_elements(in_data,net,x, Busbars):
             if 'in_service' in in_data[x]:
                 in_service = bool(in_data[x]['in_service']) if isinstance(in_data[x]['in_service'], bool) else (in_data[x]['in_service'] == 'true' or in_data[x]['in_service'] == True)
             pp.create_tcsc(net, from_bus=from_bus_idx, to_bus=to_bus_idx, name=in_data[x]['name'], id=in_data[x]['id'], x_l_ohm=in_data[x]['x_l_ohm'], x_cvar_ohm=in_data[x]['x_cvar_ohm'], set_p_to_mw=in_data[x]['set_p_to_mw'], thyristor_firing_angle_degree=in_data[x]['thyristor_firing_angle_degree'], controllable=in_data[x]['controllable'], min_angle_degree=in_data[x]['min_angle_degree'], max_angle_degree=in_data[x]['max_angle_degree'], in_service=in_service)
+            _electrisim_keep_label(net, in_data[x])
                    
         if (in_data[x]['typ'].startswith("SSC")):
             bus_idx = Busbars.get(in_data[x]['bus'])
@@ -8047,6 +8058,7 @@ def create_other_elements(in_data,net,x, Busbars):
             if 'in_service' in in_data[x]:
                 in_service = bool(in_data[x]['in_service']) if isinstance(in_data[x]['in_service'], bool) else (in_data[x]['in_service'] == 'true' or in_data[x]['in_service'] == True)
             pp.create_ssc(net, bus=bus_idx, name=in_data[x]['name'], id=in_data[x]['id'], r_ohm=in_data[x]['r_ohm'], x_ohm=in_data[x]['x_ohm'], set_vm_pu=in_data[x]['set_vm_pu'], vm_internal_pu=in_data[x]['vm_internal_pu'], va_internal_degree=in_data[x]['va_internal_degree'], controllable=in_data[x]['controllable'], in_service=in_service)
+            _electrisim_keep_label(net, in_data[x])
         
 
         if (in_data[x]['typ'].startswith("Storage")):
@@ -13523,6 +13535,7 @@ def optimalPowerFlow(net, opf_params):
             net, _as_calculate_voltage_angles(opf_params.get('calculate_voltage_angles', 'auto')))
         init = opf_params.get('init', 'pf')
         _electrisim_set_aside_dc_network(net, 'Optimal power flow', keep_ac_draw=True)
+        opf_parts = opf_equivalents.replace_unmodelled(net, _electrisim_warn)
         delta = float(opf_params.get('delta', 1e-8))
         trafo_model = opf_params.get('trafo_model', 't')
         trafo_loading = opf_params.get('trafo_loading', 'current')
@@ -14174,6 +14187,7 @@ def optimalPowerFlow(net, opf_params):
         staticgeneratorsList = list()
         dclinesList = list()
         
+        opf_equivalents.drop_parts(net, opf_parts)
         # Process bus results with OPF-specific data
         for index, row in net.res_bus.iterrows():
             try:
