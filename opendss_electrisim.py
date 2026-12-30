@@ -655,7 +655,12 @@ def _opendss_converter_stand_ins(in_data, frequency):
         _opendss_warn_dc_left_out(in_data)
         return []
     try:
-        result = _opendss_electrisim_load_flow(in_data, frequency)
+        # With voltage-controlled generators the grid's bus is held at its set voltage
+        # (_opendss_hold_set_points), as pandapower's slack; else it is behind its impedance.
+        held = any(isinstance(e, dict) and str(e.get('typ', '')).startswith('Generator')
+                   and str(e.get('in_service', True)).strip().lower() not in ('false', 'no', '0')
+                   for e in in_data.values())
+        result = _opendss_electrisim_load_flow(in_data, frequency, grid_behind_impedance=not held)
     except Exception as exc:   # noqa: BLE001 - said in the warning
         print(f"[OpenDSS] Converter AC-side load flow failed: {exc}")
         _opendss_warn_dc_left_out(in_data, failure=str(exc))
@@ -1244,11 +1249,15 @@ def _opendss_snapshot_solve_plans(algorithm, max_iterations):
     return plans
 
 
-def _opendss_bus_v1_pu(dss_mod, bus_name):
-    """Positive-sequence voltage of a bus in pu of its kV base (L-N), or None."""
+def _opendss_bus_v1_pu(dss_mod, bus_name, kv=None):
+    """
+    Positive-sequence voltage of a bus in pu of ``kv`` (line-to-line), or None. A set-point is per unit of
+    its own element's kV; without ``kv`` the bus's base counts, which OpenDSS picks as the nearest of the
+    voltage bases and may miss (case14's 12 kV generator bus at 1.09 pu had 14 kV).
+    """
     try:
         dss_mod.Circuit.SetActiveBus(bus_name)
-        base_ln_kv = float(dss_mod.Bus.kVBase())
+        base_ln_kv = float(kv) / math.sqrt(3) if kv else float(dss_mod.Bus.kVBase())
         seq = dss_mod.Bus.SeqVoltages()
         if base_ln_kv <= 0 or not seq or len(seq) < 2:
             return None
@@ -1256,6 +1265,13 @@ def _opendss_bus_v1_pu(dss_mod, bus_name):
         return v1 if math.isfinite(v1) else None
     except Exception:
         return None
+
+
+def _opendss_source_ll_kv(dss_mod):
+    """The active Vsource's rated kV when it is three-phase (line-to-line then), else None."""
+    if dss_mod.CktElement.NumPhases() != 3:
+        return None
+    return _opendss_float(dss_mod.Properties.Value('basekv'), None)
 
 
 def _opendss_pv_q_loop(dss_mod, execute_dss_command, generators_dict, tol_pu=1e-4, max_outer=60):
@@ -1298,6 +1314,7 @@ def _opendss_pv_q_loop(dss_mod, execute_dss_command, generators_dict, tol_pu=1e-
                 'kind': 'gen', 'name': gen_name,
                 'bus': dss_mod.CktElement.BusNames()[0].split('.')[0],
                 'vset': float(dss_mod.Properties.Value('Vpu') or 1.0),
+                'kv': _opendss_float(dss_mod.Properties.Value('kV'), None),
                 'u': kvar,
                 # No Q limits, as pandapower's load flow (enforce_q_lims off).
                 'umax': float('inf'),
@@ -1318,7 +1335,7 @@ def _opendss_pv_q_loop(dss_mod, execute_dss_command, generators_dict, tol_pu=1e-
             controls.append({
                 'kind': 'src', 'name': src,
                 'bus': dss_mod.CktElement.BusNames()[0].split('.')[0],
-                'vset': pu, 'u': pu, 'umin': 0.5 * pu, 'umax': 2.0 * pu, 'step': 0.01,
+                'kv': _opendss_source_ll_kv(dss_mod), 'vset': pu, 'u': pu, 'umin': 0.5 * pu, 'umax': 2.0 * pu, 'step': 0.01,
                 'max_move': 0.05,
             })
         except Exception as e:
@@ -1342,7 +1359,7 @@ def _opendss_pv_q_loop(dss_mod, execute_dss_command, generators_dict, tol_pu=1e-
         execute_dss_command('solve')
         if not (_opendss_circuit_has_usable_solution(dss_mod) and dss_mod.Solution.Converged()):
             return None
-        v = [_opendss_bus_v1_pu(dss_mod, c['bus']) for c in controls]
+        v = [_opendss_bus_v1_pu(dss_mod, c['bus'], c['kv']) for c in controls]
         if any(x is None or x < 0.3 or x > 3.0 for x in v):
             return None
         return np.array(v)
@@ -1494,6 +1511,98 @@ def _opendss_pv_q_loop(dss_mod, execute_dss_command, generators_dict, tol_pu=1e-
             execute_dss_command(f'set loadmult={lm0:.6g}')
 
 
+def _opendss_hold_set_points(dss_mod, execute_dss_command, generators_dict, tol_pu=1e-4, gen_tol_pu=2e-3,
+                             max_steps=40):
+    """
+    After a converged solve with voltage-controlled generators (Model=3): each external
+    grid's EMF is moved until its bus is at the voltage set on it, as _opendss_pv_q_loop
+    does, and each generator's bus is checked. OpenDSS's Vsource holds the EMF behind its
+    short-circuit impedance, so a grid's bus was 0.03 pu low on CIGRE HV, and the result
+    depended on which attempt had converged. True when every set-point is held; a grid
+    without such generators is left as it is.
+    """
+    try:
+        if dss_mod.Solution.Mode() != 0:   # one snapshot only: a daily run would run its day again
+            return True
+    except Exception:
+        return True
+    gens = []
+    for gen_name in dict.fromkeys((generators_dict or {}).values()):
+        if not gen_name or dss_mod.Circuit.SetActiveElement(f'Generator.{gen_name}') < 0:
+            continue
+        if not dss_mod.CktElement.Enabled() or int(float(dss_mod.Properties.Value('Model') or 1)) != 3:
+            continue
+        gens.append((gen_name, dss_mod.CktElement.BusNames()[0].split('.')[0],
+                     float(dss_mod.Properties.Value('Vpu') or 1.0),
+                     _opendss_float(dss_mod.Properties.Value('kV'), None)))
+    if not gens:
+        return True
+    sources = []
+    for src in dss_mod.Vsources.AllNames() or []:
+        dss_mod.Circuit.SetActiveElement(f'Vsource.{src}')
+        if not dss_mod.CktElement.Enabled() or dss_mod.CktElement.NumPhases() != 3:
+            continue
+        pu = float(dss_mod.Properties.Value('pu') or 1.0)
+        sources.append({'name': src, 'bus': dss_mod.CktElement.BusNames()[0].split('.')[0],
+                        'kv': _opendss_source_ll_kv(dss_mod), 'vset': pu, 'u': pu, 'slope': 1.0, 'last': None})
+    limit, good = 0.05, None   # the largest move, and the last EMFs that gave a solution
+    for _ in range(max_steps):
+        worst = 0.0
+        for c in sources:
+            v = _opendss_bus_v1_pu(dss_mod, c['bus'], c['kv'])
+            if v is None:
+                return False
+            if c['last'] and abs(c['u'] - c['last'][0]) > 1e-9:
+                # Secant; kept in a range that neither stalls nor reverses the step.
+                c['slope'] = min(max((v - c['last'][1]) / (c['u'] - c['last'][0]), 0.1), 3.0)
+            c['last'] = (c['u'], v)
+            worst = max(worst, abs(c['vset'] - v))
+        if worst < tol_pu:
+            break
+        good = [c['u'] for c in sources]
+        while True:
+            for c, u in zip(sources, good):
+                move = (c['vset'] - c['last'][1]) / c['slope']
+                c['u'] = u + min(max(move, -limit), limit)
+                execute_dss_command(f"Edit Vsource.{c['name']} pu={c['u']:.8f}")
+            # The mode set again after the edit: without it, Monte Carlo samples solved from here
+            # missed the snapshot with the same loads by up to 0.014 pu.
+            execute_dss_command('set Mode=Snapshot')
+            execute_dss_command('solve')
+            if _opendss_circuit_has_usable_solution(dss_mod) and dss_mod.Solution.Converged():
+                break
+            # Diverged: back to the last solution (a mode change clears the voltages), then half the move.
+            limit /= 2.0
+            for c, u in zip(sources, good):
+                execute_dss_command(f"Edit Vsource.{c['name']} pu={u:.8f}")
+            execute_dss_command('set Mode=Snapshot')
+            execute_dss_command('solve')
+            if limit < 1e-3 or not (_opendss_circuit_has_usable_solution(dss_mod) and dss_mod.Solution.Converged()):
+                print('[OpenDSS] Set-points: no solution while the external grid was brought to its voltage')
+                return False
+    else:
+        print(f'[OpenDSS] Set-points: an external grid still {worst:.2e} pu from its voltage')
+        return False
+    for gen_name, bus, vset, kv in gens:
+        v = _opendss_bus_v1_pu(dss_mod, bus, kv)
+        if v is None or abs(v - vset) > gen_tol_pu:
+            print(f'[OpenDSS] Set-points: generator {gen_name} at {v} pu, set to {vset}')
+            return False
+    return True
+
+
+SET_POINTS_FREE_NOTE = (
+    "OpenDSS found no solution that holds every voltage set-point, so these results are its own solution: the "
+    "external grid is a source behind its short-circuit impedance, and its bus or a generator's may be away "
+    "from the voltage set on it. Compare with the load flow (pandapower).")
+
+
+def _opendss_queue_unheld_plan(plans, plan):
+    """The first attempt that converged without holding the set-points goes last, to be taken as it is."""
+    if plan.get('unheld') and not any(p.get('set_points_free') for p in plans):
+        plans.append(dict(plan, set_points_free=True, unheld=False, label=f"{plan['label']}, set-points not held"))
+
+
 def _opendss_solve_snapshot_plan(dss_mod, execute_dss_command, plan, generators_dict=None):
     """Solve a freshly built circuit for one plan; Vminpu plans relax then restore PQ behaviour."""
     if plan.get('pv_q_loop'):
@@ -1502,6 +1611,7 @@ def _opendss_solve_snapshot_plan(dss_mod, execute_dss_command, plan, generators_
             return _opendss_circuit_converged(dss_mod)
         ok = _opendss_pv_q_loop(dss_mod, execute_dss_command, generators_dict)
         print(f"[OpenDSS] PV generators by outer Q loop: {'held' if ok else 'not held'}")
+        plan['loop_lost'] = not ok
         return ok and _opendss_circuit_converged(dss_mod)
     vminpu = plan.get('gen_vminpu')
     if vminpu is not None and generators_dict:
@@ -1510,6 +1620,10 @@ def _opendss_solve_snapshot_plan(dss_mod, execute_dss_command, plan, generators_
     if vminpu is not None and generators_dict and _opendss_circuit_has_usable_solution(dss_mod):
         _opendss_set_all_generator_vminpu(execute_dss_command, generators_dict, 0.50)
         execute_dss_command('solve')
+    if generators_dict and not plan.get('set_points_free') and _opendss_circuit_has_usable_solution(dss_mod) \
+            and dss_mod.Solution.Converged():
+        plan['unheld'] = not _opendss_hold_set_points(dss_mod, execute_dss_command, generators_dict)
+        return not plan['unheld']
     return _opendss_circuit_converged(dss_mod)
 
 
@@ -6045,6 +6159,7 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                 execute_dss_command('set Mode=Snapshot')
                 monte_carlo_snapshot_failed = not _opendss_solve_snapshot_plan(
                     dss, execute_dss_command, plan, gens_for_solve)
+                _opendss_queue_unheld_plan(plan_queue, plan)
                 if monte_carlo_snapshot_failed and build_attempt + 1 < len(plan_queue):
                     raise _MonteCarloSnapshotFailed()
                 execute_dss_command(f'set Mode={mode}')
@@ -6073,6 +6188,7 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                         entry['values'].append(sample['loading_percent'])
             else:
                 _opendss_solve_snapshot_plan(dss, execute_dss_command, plan, gens_for_solve)
+                _opendss_queue_unheld_plan(plan_queue, plan)
         except _MonteCarloSnapshotFailed:
             print(f"[OpenDSS] Monte Carlo initial snapshot did not converge: {plan['label']}")
         except Exception as e:
@@ -6113,7 +6229,7 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                 break
 
             solution_usable = _opendss_circuit_has_usable_solution(dss)
-            if converged and solution_usable:
+            if converged and solution_usable and not (plan.get('unheld') or plan.get('loop_lost')):
                 break
             if solution_usable and usable_plan is None:
                 usable_plan = dict(plan)
@@ -6142,6 +6258,12 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
      StoragesDict, StoragesDictId, PVSystemsDict, PVSystemsDictId, ExternalGridsDict, ExternalGridsDictId,
      circuit_source_element_name) = element_dicts
 
+    if plan.get('set_points_free'):
+        _opendss_warn(SET_POINTS_FREE_NOTE)
+    elif plan.get('loop_lost') and dss.Solution.Converged():
+        _opendss_warn("OpenDSS found no solution that holds the generators' voltage set-points: these results are "
+                      "its last attempt, at another operating point, and may be far from the network's. Compare "
+                      "with the load flow (pandapower).")
     if not monte_carlo_mode:
         if not _opendss_circuit_converged(dss):
             iters = 0
@@ -7656,6 +7778,8 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
                 print(f"[OpenDSS][HARMONICS] Generators seeded from Electrisim's load flow: {seeded} {why}")
                 if not seeded:
                     plan = dict(plan, label=f"{plan['label']}: {why}")
+                    if any(p.get('set_points_free') for p in harmonic_plans):
+                        continue
                     break
                 # From a start near the operating point: loads as constant impedance first (a linear
                 # solve, its voltages close to Electrisim's), then as set. From the no-load start
@@ -7679,6 +7803,9 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
             else:
                 converged = (_opendss_solve_snapshot_plan(dss, execute_dss_command, plan, GeneratorsDict)
                              and dss.Solution.Converged())
+                _opendss_queue_unheld_plan(harmonic_plans, plan)
+                if converged and plan.get('set_points_free'):
+                    _opendss_warn(SET_POINTS_FREE_NOTE)
         except Exception as e:
             print(f"[OpenDSS][HARMONICS] Fundamental solve failed ({plan['label']}): {e}")
             converged = False
@@ -8273,7 +8400,8 @@ def _dg_build_and_solve(in_data, frequency, controlmode='Time'):
         # The load flow's ladder of attempts: a diverged solve leaves NaN that
         # only a rebuild clears, and the first (Normal) one diverges on some
         # networks Newton solves - this screening used to stop there, all NaN.
-        for plan in _opendss_snapshot_solve_plans('Normal', 100):
+        plans = _opendss_snapshot_solve_plans('Normal', 100)
+        for plan in plans:
             work = copy.deepcopy(in_data)
             try:
                 dss.Basic.ClearAll()
@@ -8297,6 +8425,7 @@ def _dg_build_and_solve(in_data, frequency, controlmode='Time'):
             execute_dss_command(f"set MaxIterations={plan['max_iterations']}")
             execute_dss_command('set tolerance=0.0001')
             converged = _opendss_solve_snapshot_plan(dss, execute_dss_command, plan, GeneratorsDict)
+            _opendss_queue_unheld_plan(plans, plan)
             if converged and _opendss_circuit_has_usable_solution(dss):
                 break
         bus_metrics, line_metrics, source_p_kw = _dg_collect_metrics(
