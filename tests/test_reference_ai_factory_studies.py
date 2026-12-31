@@ -1362,7 +1362,8 @@ def test_emt_islanded_at_full_load_the_stores_cannot_carry_it(client):
     only while the eSTATCOM's supercapacitors last: drawn at some 14.5 MW,
     they reach its blocking voltage within 0.1 s, the BESS alone then hold
     11 MVA against some 20 MW, and the racks are lost - with or without the
-    hand-over. Frequency easing cannot help either: the voltage falls
+    hand-over: at the 0.1 ms control step Hall B's 10 only, at 20 us 22,
+    the lineups' too. Frequency easing cannot help either: the voltage falls
     within some 10 ms, the rectifiers' PLLs reading 52-56 Hz from it.
     """
     conv, blocked, lost, low, knife_edge = _emt_islanded_at_full_load(client, {r: _UV_EASING for r in _LINEUP_RECTIFIERS})
@@ -1374,7 +1375,7 @@ def test_emt_islanded_at_full_load_the_stores_cannot_carry_it(client):
         client, {r: {**_UV_EASING, 'uv_floor_pu': '0.5'} for r in _LINEUP_RECTIFIERS})
     assert 80 < blocked['eSTATCOM'] < 120
     assert all(blocked[f'Lineup A rectifier {k}'] > blocked['eSTATCOM'] for k in (1, 2, 3, 4)), blocked
-    assert len(lost) > 20
+    assert len(lost) >= 10        # 22 at a control step of 20 us
 
 
 def test_emt_variant_bus_stores_carry_the_island_when_the_rectifiers_hand_over(client):
@@ -1425,10 +1426,12 @@ def test_emt_ssts_hand_over_to_their_stores(client):
     Hall B's SSTs easing too (0.85 pu, to 0.1): each SST's rectifier reads
     the dip and holds its link, and its DC/DC stage caps what it delivers,
     Hall B's 800 V sagging into its stores' droop. With the 20c variant's
-    stores, Hall B's SSTs - which blocked at 141 ms once the eSTATCOM
-    emptied - now run on to the end; only the eSTATCOM blocks, and the 800 V
-    holds at 0.96 pu - at the converters' 0.1 ms control step: at 20 us it
-    dips to 0.86 pu, so that margin is not one to rely on. With the drawn 2.5 MW stores the floor of 0.1 hands
+    stores this does not keep Hall B's SSTs on: their rectifiers block at
+    141 ms, 3 ms after the eSTATCOM empties (at a control step of 20 us at
+    108 ms, 5 ms after it), and the stores carry Hall B. No rack is lost;
+    the 800 V holds at 0.953 pu, at 20 us at 0.916, so that margin is not
+    one to rely on. (Until the grid-forming limiter carried the voltage a
+    sample ahead they seemed to run on to the end, at 0.1 ms only.) With the drawn 2.5 MW stores the floor of 0.1 hands
     them more than they can take: Hall B's 800 V collapses at 31 ms, its
     stores' converters and the SSTs' DC/DC stages blocking - as the
     rectifiers' does, the floor must leave on the SSTs what the stores
@@ -1438,8 +1441,8 @@ def test_emt_ssts_hand_over_to_their_stores(client):
     big = {f'{s} converter': {'rated_mw': '6' if s.startswith('Hall B') else '7'} for s in _BUS_STORES}
     conv, blocked, lost, low, knife_edge = _emt_islanded_at_full_load(
         client, {**big, **{r: _UV_EASING for r in _LINEUP_RECTIFIERS}, **ssts})
-    assert not lost and low > 0.955
-    assert [k for k in blocked if k.startswith('Hall B')] == [] and blocked['eSTATCOM'] > 120
+    assert not lost and low > 0.95 and blocked['eSTATCOM'] > 120
+    assert all(0 < blocked[f'{s} rectifier'] - blocked['eSTATCOM'] < 10 for s in _HALL_B_SSTS), blocked
     assert 20 < conv['Hall B SST 1 rectifier']['uv_eased_at_ms'] < 25
     dcdc = conv['Hall B SST 1 DC/DC']
     assert dcdc['eased_ms'] > 200 and dcdc['ease_min_pu'] == pytest.approx(0.1)

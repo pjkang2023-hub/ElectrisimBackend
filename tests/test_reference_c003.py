@@ -500,8 +500,8 @@ def test_emt_board_fault_collapses_the_whole_island(client):
 def test_emt_recovery_needs_pcs_short_time_current(client, limit, recovers):
     """
     After that board fault clears, the island recovers only if the PCS can give some 1.4 pu: at 1.2 pu they stay in
-    current limit (the boards at 0.935 pu, 3 % unbalance, 400 ms after), at 1.4 pu they leave it with the fault and
-    the boards return to 0.96 pu balanced. 1.3 pu is marginal: they recover at a control step of 0.1 ms, not at 20 us. The workbook's 1.1 pu (ASSUMED) latches too. Model-dependent (Electrisim's
+    current limit (the boards at 0.95 pu, unbalanced by 1-3 %, 400 ms after), at 1.4 pu they leave it with the fault and
+    the boards return to 0.96 pu balanced. At 1.3 pu they latch too, at control steps of 0.1 ms, 20 us and 5 us. The workbook's 1.1 pu (ASSUMED) latches too. Model-dependent (Electrisim's
     averaged grid-forming PCS, generic grid-following SOFC inverters): the PCST5500's short-time current and its
     recovery from current limit are vendor questions.
     """

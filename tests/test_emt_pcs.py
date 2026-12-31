@@ -199,6 +199,56 @@ def test_grid_forming_pcs_holds_its_current_limit():
     assert held[1e-4] == pytest.approx(held[None], rel=0.01)
 
 
+def test_grid_forming_pcs_limits_an_unbalanced_fault():
+    """
+    Feeding a phase-to-phase fault, a sampled grid-forming PCS gives the power and the voltages one controlled every
+    step does. Its limits scale the voltage across its reactor; with its bus's voltage a sample behind the one it sets -
+    lined up in positive sequence only - it gave less power, and less negative-sequence voltage.
+    """
+    q = P['pcs'][0]
+    zb = P['grid']['v_ll'] ** 2 / q['s_rated']
+    r, l = q['r_pu'] * zb, q['x_pu'] * zb / W
+    v = complex(math.sqrt(2 / 3) * P['grid']['v_ll'])
+    i_max = P['limit_pu'] * math.sqrt(2) * q['s_rated'] / (math.sqrt(3) * P['grid']['v_ll'])
+    r_load, r_fault = 1.5 * abs(v) / i_max, 0.15 * abs(v) / i_max
+    got = {}
+    for t_sample in (None, 1e-4):
+        ckt = es.Circuit()
+        ang = -np.arange(3) * A120
+        bus = [ckt.node(f'bus {k}') for k in range(3)]
+        k_e = [ckt.add_rl(0, bus[k], r, l, ac=(abs(v), W, ang[k]), controlled=True) for k in range(3)]
+        for k in range(3):
+            ckt.add_r(bus[k], 0, r_load)
+        arc = ckt.node('fault')
+        k_f = ckt.add_switch(bus[1], arc, closed=False)
+        ckt.add_r(arc, bus[2], r_fault)
+        ckt.at(0.02, lambda st, k=k_f: st.set_switch(k, True))
+        dc = ckt.node('DC link', P['v_dc'])
+        ckt.add_c(0, dc, 1.0, w0=-P['v_dc'])
+        k_src = ckt.add_isrc(0, dc, i0=0.0)
+        k_dc = ckt.add_rl(0, dc, 1e-3, 0.0, e0=P['v_dc'])
+        i = v / complex(r_load + r, W * l)
+        ctrl = GridFormingVsc.standalone(
+            droop_pf=q['droop_pf'], droop_qv=q['droop_qv'], tau_f=P['tau_f'],
+            label='PCS', w0=W, ac_nodes=bus, k_e=k_e, k_block=[], k_src=k_src, k_dc_out=k_dc, p_node=dc,
+            r=r, l=l, i_max=i_max, v_nom_peak=abs(v), block_v=0.0, block_i=1e12,
+            mode_dc='p_mw', mode_ac='q_mvar', s_rated=q['s_rated'],
+            v_ph=v, i_ph=i, e_ph=v, c_link=1.0, v_link=P['v_dc'], i_dc=0.0, t_sample=t_sample)
+        ckt.add_controller(ctrl.control)
+        ckt.start_in_ac_steady_state(W)
+        sim = ckt.simulate(0.2, 1e-5)
+        assert ctrl.k_ph < 0.95                         # its per-phase limit at work
+        t = sim['t']
+        last = t > t[-1] - 2 * 2 * math.pi / W
+        i_ph, v_ph = sim['i_rl'][last][:, k_e], sim['v'][last][:, bus]
+        f = np.array([2.0 * np.mean(v_ph[:, k] * np.exp(-1j * W * t[last])) for k in range(3)]) / abs(v)
+        a = np.exp(1j * A120)
+        got[t_sample] = [float(np.mean(np.sum(v_ph * i_ph, axis=1))) / q['s_rated'],
+                         abs(f[0] + a * f[1] + a * a * f[2]) / 3, abs(f[0] + a * a * f[1] + a * f[2]) / 3]
+    print('power, V1, V2 (pu):', got)
+    assert got[1e-4] == pytest.approx(got[None], rel=0.02)
+
+
 # --- On the drawn network ------------------------------------------------------------------------
 
 def _emt(**kw):

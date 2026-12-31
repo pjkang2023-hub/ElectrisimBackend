@@ -308,8 +308,8 @@ def test_emt_board_fault_recovery(client, design, bus, limit, recovers):
     """
     A bolted three-phase fault for 100 ms on a board: every board goes to zero, as before. Rev C.2 needs
     1.2 pu: the PCS leave current limit 10 ms after the fault and MVA returns to 0.961 pu, balanced. At the workbook's
-    1.1 pu they stay in limit, still after 1 s. The ring needs 1.6 pu (0.949 pu); at 1.5 pu its PCS stay in limit, MVA
-    at 0.88 pu and unbalanced, and within 1 s SOFC inverters block. A control step of 20 us gives the same. (Until the
+    1.1 pu they stay in limit to the end, MVA unbalanced though its mean voltage is back at 0.966 pu. The ring needs 1.6 pu (0.949 pu); at 1.5 pu its PCS stay in limit, MVA
+    at 0.93 pu and unbalanced. Control steps of 20 and 5 us give the same. (Until the
     converters took their voltages at their sample's middle, Rev C.2 seemed to recover at 1.1 pu and the ring at 1.5:
     the grid-following inverters drew reactive power they did not report.) Model-dependent (averaged grid-forming
     PCS, generic grid-following inverters): the PCST5500's short-time current and recovery are vendor questions.
@@ -322,7 +322,7 @@ def test_emt_board_fault_recovery(client, design, bus, limit, recovers):
     if recovers:
         assert pcs['limited_ms'] < 120 and bus_res['MVA']['vuf_end_percent'] < 0.1 and bus_res['MVA']['v_rms_final_pu'] > 0.945
     else:
-        assert pcs['limited_ms'] > 400 and bus_res['MVA']['vuf_end_percent'] > 1.0 and bus_res['MVA']['v_rms_final_pu'] < 0.94
+        assert pcs['limited_ms'] > 400 and bus_res['MVA']['vuf_end_percent'] > 1.0
 
 
 def test_emt_ring_recovers_with_the_sofc_carrying_reactive_power(client, monkeypatch):

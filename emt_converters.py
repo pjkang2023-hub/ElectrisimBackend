@@ -448,7 +448,7 @@ class Vsc:
         self.f_f = self.w0 / (2 * math.pi)                   # its frequency's filter from its PLL's restart, not the dip's
         self.lfsm_hold_until = t + getattr(self, 'lfsm_hold_s', 0.0)  # LFSM-O held while its PLL settles
         self.t_last = self.t_step = self.t_next = t
-        self.v_prev = None
+        self.v_prev = self.v_last = None
         self.acc_v, self.acc_vdc, self.acc_load, self.acc_p = np.zeros(3), 0.0, 0.0, 0.0
         return True
 
@@ -697,6 +697,16 @@ class GridFormingVsc(Vsc):
         """
         return park(v, theta if self.t_sample is None else theta - 0.5 * self.w_gf * self.t_sample)
 
+    def _v_ahead(self, v):
+        """
+        Its bus's voltages when what it sets now acts. Sampled, v is their mean over the last sample and its bridge
+        holds e over the next, a sample later: v carried on by its last change. Turned to the later angle instead, only
+        its positive sequence arrives: in an unbalanced fault the negative sequence, turning backwards, came out
+        two samples' angle off, and its limits, e = v + (e - v) k, drove 9 to 13 % too little power (against PSCAD).
+        """
+        v_last, self.v_last = self.v_last, v
+        return v if self.t_sample is None or v_last is None else 2.0 * v - v_last
+
     def _voltage_loop(self, state, theta, v, i, e_mag, v_dc, dt):
         loop = self.v_loop
         w = self.w_gf
@@ -727,6 +737,7 @@ class GridFormingVsc(Vsc):
 
     def _gf_start(self, droop_pf, droop_qv, tau_f, unbalance_control=False, i2_limit_pu=0.3):
         self.v_loop = None
+        self.v_last = None                        # its bus's voltages at its last sample
         # Its negative-sequence control: off, or holding its bus's V2 at zero.
         self.unbalance_control = bool(unbalance_control)
         self.i2_max = min(max(i2_limit_pu, 0.0), 1.0) * self.i_max
@@ -824,7 +835,8 @@ class GridFormingVsc(Vsc):
         # sample's scaling set, and would chase).
         i_d, i_q = park(i, theta)
         i_mag = math.hypot(i_d, i_q)
-        v_d, v_q = self._park_v(v, theta)
+        v_n = self._v_ahead(v)
+        v_d, v_q = park(v_n, theta if self.t_sample is None else theta + 0.5 * self.w_gf * self.t_sample)
         if self.v_ramp is not None and t_s > 0.1 * self.v_ramp[0]:
             # Its terminal against the ramp's own line: how far below it saturating cores pull it, and when.
             t_r, to = self.v_ramp
@@ -869,7 +881,7 @@ class GridFormingVsc(Vsc):
                 if target >= 1.0 and self.k_ph > 0.995:
                     self.k_ph = 1.0                   # back under its limit: done, not approaching 1 forever
         if self.k_ph < 1.0:
-            e = v + (e - v) * self.k_ph
+            e = v_n + (e - v_n) * self.k_ph
             self.k_ph_min = min(self.k_ph_min, self.k_ph)
             if self.k_ph < 0.99:
                 self.phase_limited_time += dt
