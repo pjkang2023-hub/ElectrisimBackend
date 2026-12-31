@@ -1742,18 +1742,20 @@ def _energise_filter(client, quiet, controlled=False, load=1.0):
 def test_energising_the_filter_on_the_island(client, quiet):
     """
     The backbone filter (Section 6w) switched on with the island at full
-    load, its breaker's three poles together: NOT a safe operation, though
-    this run rides through it. Its inrush, some 66 A, is small - its reactor
-    holds it - but the inverters run at 0.95 of their rating with a 1.2
+    load, its breaker's three poles together: NOT a safe operation. Its
+    inrush, some 66 A before the collapse, is small - its reactor holds it -
+    but the inverters run at 0.95 of their rating with a 1.2
     limit: the inrush and the bus's ringing (near 460 Hz, the filter against
-    the inverters' reactors and T2s) take them to their current limit for
-    15 ms. Held at it they are current sources, and the SSTs - constant
-    power - pull the backbone down, and block below 0.8 pu. How far it falls
-    turns on the converters' control step: 0.956 pu at the study's 0.1 ms,
-    0.845 at 20 us, and at 5 us 0.64 - every SST blocked, the racks lost, the
-    island at 61 Hz. (Until the converters took their voltages at their
-    sample's middle it collapsed at 0.1 ms too.) At 93 % load it falls to
-    0.966, 0.904 and 0.817 pu, at 85 % to 0.977 and 0.910 pu. Closed by a
+    the inverters' reactors and T2s) take them to their current limit.
+    Held at it they are current sources, and the SSTs - constant
+    power - pull the backbone down, and block below 0.8 pu: 0.776 pu at the study's
+    0.1 ms control step, 0.677 at 20 us and 0.630 at 5 us - every SST
+    blocked, the island at 61 Hz. (Until the grid-forming limiter carried
+    the voltage a sample ahead it rode through at 0.1 ms, at 0.956 pu, and
+    collapsed at 5 us only.) At 85 % load it holds: 0.893, 0.885 and
+    0.885 pu. At 93 % it is marginal, and the control step decides: it
+    collapses at 0.1 ms, 20 us and 5 us and just holds at 2.5 us, at
+    0.798 pu. Closed by a
     synchronous breaker - a and b at a zero of their line voltage, c a
     quarter cycle later - the inrush halves, the backbone stays within
     0.98-1.02 pu and nothing blocks: close it so, or before the load.
@@ -1761,8 +1763,8 @@ def test_energising_the_filter_on_the_island(client, quiet):
     emt, pcs = _energise_filter(client, quiet)
     en = emt['energise']
     assert en['closed_ms'] == [40.0, 40.0, 40.0] and 0.05 < en['i_peak_ka'] < 0.1
-    assert en['v_rms_min_pu'] == pytest.approx(0.956, abs=0.01) and not emt['converters_blocked']
-    assert 10 < max(c['limited_ms'] for c in pcs) < 20        # at their limit: the collapse is a control step away
+    assert en['v_rms_min_pu'] == pytest.approx(0.776, abs=0.02) and len(emt['converters_blocked']) == 6
+    assert max(c['limited_ms'] for c in pcs) > 20 and max(c['f_max_hz'] for c in pcs) > 60.5
     emt, pcs = _energise_filter(client, quiet, controlled=True)
     en = emt['energise']
     assert en['controlled'] and en['i_peak_ka'] < 0.04
@@ -1770,7 +1772,7 @@ def test_energising_the_filter_on_the_island(client, quiet):
     assert not emt['converters_blocked'] and max(c['limited_ms'] for c in pcs) < 10
     assert sum(c['p_end_mw'] for c in pcs) > 11
     emt, pcs = _energise_filter(client, quiet, load=0.85)
-    assert not emt['converters_blocked'] and emt['energise']['v_rms_min_pu'] > 0.9
+    assert not emt['converters_blocked'] and emt['energise']['v_rms_min_pu'] > 0.88
 
 
 # --- The specification's own example: 30 MW of racks on nine blocks, N+1 ---------------------------
