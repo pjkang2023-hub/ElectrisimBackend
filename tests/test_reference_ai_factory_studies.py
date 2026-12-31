@@ -1381,8 +1381,9 @@ def test_emt_variant_bus_stores_carry_the_island_when_the_rectifiers_hand_over(c
     """
     The same island with the 20c variant's bus stores - converters of 7 MW
     (6 MW in Hall B). Holding their 800 V, the rectifiers keep drawing: the
-    BESS PCS sit at their current limit for some 0.2 s, Hall B's SSTs block
-    at 47 ms and the 800 V buses fall to 0.91-0.95 pu - the racks ride
+    BESS PCS sit at their current limit for some 0.25 s, the eSTATCOM empties
+    at 88 ms and Hall B's SSTs block 1 ms after it (at a control step of
+    20 us too), and the 800 V buses fall to 0.94 pu - the racks ride
     through on the stores' droop. Backing off at once on the voltage's dip (0.85 pu,
     to 0.1 of their rating), the rectifiers hand their lineups to the stores
     within 3 ms: the BESS are at their limit for 11 ms, the 800 V holds at
@@ -1397,13 +1398,15 @@ def test_emt_variant_bus_stores_carry_the_island_when_the_rectifiers_hand_over(c
     changed by a few parts in 10^9, moves the dips and the trips. The limits
     here span what ten such runs gave each way (0.915-0.941 pu holding,
     0.790-0.871 pu easing by frequency, a rack lost in three); backing off on
-    the voltage gave 0.9534 pu in all four of its runs.
+    the voltage gave 0.9534 pu in all four of its runs. At a control step of
+    20 us the lows move further: 0.88 pu holding, 0.94 pu backing off on the
+    voltage, 0.95 pu easing by frequency.
     """
     big = {f'{s} converter': {'rated_mw': '6' if s.startswith('Hall B') else '7'} for s in _BUS_STORES}
     conv, blocked, lost, low, knife_edge = _emt_islanded_at_full_load(client, big)
     assert not lost and 0.89 < low < 0.95 and knife_edge
     assert conv['Substation BESS PCS 1']['limited_ms'] > 150
-    assert blocked['Hall B SST 1 rectifier'] < 60
+    assert 80 < blocked['eSTATCOM'] < blocked['Hall B SST 1 rectifier'] < 100
     assert 'eased_ms' not in conv['Lineup A rectifier 1']
     conv, blocked, lost, low, knife_edge = _emt_islanded_at_full_load(client, {**big, **{r: _UV_EASING for r in _LINEUP_RECTIFIERS}})
     assert not lost and low > 0.95 and not knife_edge
