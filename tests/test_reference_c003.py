@@ -314,11 +314,11 @@ def _emt(client, design, **params):
 def test_emt_three_phase_fault_ridden_through(client):
     """
     EMT, a bolted three-phase fault on switchboard MVA for 80 ms: the converters current-limit and nothing blocks;
-    1.11 kA symmetrical - the owner's ~1.1 kA - against IEC's 1.50 kA with every converter at its limit.
+    1.14 kA symmetrical - the owner's ~1.1 kA - against IEC's 1.50 kA with every converter at its limit.
     """
     emt = _emt(client, 'ring', ac_fault_bus='MVA', ac_fault_type='abcg', ac_fault_resistance_ohm='0.001')
     assert not emt['converters_blocked']
-    assert emt['ac']['fault']['phases'][0]['i_sym_ka'] == pytest.approx(1.107, abs=0.02)
+    assert emt['ac']['fault']['phases'][0]['i_sym_ka'] == pytest.approx(1.140, abs=0.02)
 
 
 def test_emt_earth_fault_through_resistance_ridden_through(client):

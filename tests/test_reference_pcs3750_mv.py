@@ -1896,9 +1896,9 @@ def test_emt_nine_blocks_lose_one_at_45c(client, quiet):
     """
     The same loss in EMT, at 45 deg C: Block 9's T2 behind a 1 m feeder whose
     breakers open at 30 ms (each phase at its current's zero, by 35 ms). The
-    32 PCS step from 0.88 to 0.99 MW, at their current limit some 9 ms of
-    the first cycles (48 ms over 400 ms), the island to 59.85 Hz and the
-    backbone to 0.973 pu; no SST blocks, the racks carried. The rectifiers,
+    32 PCS step from 0.88 to 0.99 MW within their current limit (a control
+    step of 20 us: at it for 0.3 ms), the island to 59.85 Hz and the
+    backbone to 0.978 pu; no SST blocks, the racks carried. The rectifiers,
     ramp-limited, do not move - the GS1.1 take the step. The transition is
     not where the trouble is; the ten seconds after it are (ANDES above).
     """
@@ -1921,13 +1921,13 @@ def test_emt_nine_blocks_lose_one_at_45c(client, quiet):
     assert len(gfm) == 32
     for c in gfm:
         assert c['p_start_mw'] == pytest.approx(0.876, abs=0.005) and c['p_end_mw'] == pytest.approx(0.987, abs=0.005)
-        assert 5 < c['limited_ms'] < 15 and c['f_min_hz'] == pytest.approx(59.85, abs=0.01)
+        assert c['limited_ms'] < 1 and c['f_min_hz'] == pytest.approx(59.85, abs=0.01)
     for n, c in conv.items():
         if 'AFE' in n and not n.startswith('Block 9'):
             assert c['p_end_mw'] == pytest.approx(c['p_start_mw'], abs=0.001)
     bus = {b['label']: b for b in emt['ac']['buses']}
     for b in range(1, 10):
-        assert bus[f'Load backbone {b}']['v_rms_min_pu'] == pytest.approx(0.973, abs=0.002)
+        assert bus[f'Load backbone {b}']['v_rms_min_pu'] == pytest.approx(0.978, abs=0.002)
 
 
 # --- Phase 47: load shedding after a block's loss (ANDES) ----------------------------------------------

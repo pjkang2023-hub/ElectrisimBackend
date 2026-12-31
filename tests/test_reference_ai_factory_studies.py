@@ -1424,7 +1424,8 @@ def test_emt_ssts_hand_over_to_their_stores(client):
     Hall B's 800 V sagging into its stores' droop. With the 20c variant's
     stores, Hall B's SSTs - which blocked at 141 ms once the eSTATCOM
     emptied - now run on to the end; only the eSTATCOM blocks, and the 800 V
-    holds at 0.96 pu. With the drawn 2.5 MW stores the floor of 0.1 hands
+    holds at 0.96 pu - at the converters' 0.1 ms control step: at 20 us it
+    dips to 0.86 pu, so that margin is not one to rely on. With the drawn 2.5 MW stores the floor of 0.1 hands
     them more than they can take: Hall B's 800 V collapses at 31 ms, its
     stores' converters and the SSTs' DC/DC stages blocking - as the
     rectifiers' does, the floor must leave on the SSTs what the stores
