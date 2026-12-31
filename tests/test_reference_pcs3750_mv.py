@@ -1742,27 +1742,27 @@ def _energise_filter(client, quiet, controlled=False, load=1.0):
 def test_energising_the_filter_on_the_island(client, quiet):
     """
     The backbone filter (Section 6w) switched on with the island at full
-    load, its breaker's three poles together. Its inrush, some 72 A, is
-    small - its reactor holds it - but the inverters run at 0.95 of their
-    rating with a 1.2 limit: the inrush and the bus's ringing (near 460 Hz,
-    the filter against the inverters' reactors and T2s) take them to their
-    current limit for 27 ms. Held at it they are current sources, and the
-    SSTs - constant power - pull the backbone down to 0.71 pu: every SST
-    blocks below its 0.8 pu, the racks are lost, the island's frequency
-    rises to 61 Hz. Closed by a synchronous breaker - a and b at a zero of
-    their line voltage, c a quarter cycle later - the inrush halves, the
-    backbone stays within 0.98-1.02 pu and nothing blocks. Or the filter
-    goes in before the load: at 85 % its poles together still ride through
-    (the backbone at 0.93 pu), at 93 % only just (0.83 pu, the inverters
-    limited 44 ms).
+    load, its breaker's three poles together: NOT a safe operation, though
+    this run rides through it. Its inrush, some 66 A, is small - its reactor
+    holds it - but the inverters run at 0.95 of their rating with a 1.2
+    limit: the inrush and the bus's ringing (near 460 Hz, the filter against
+    the inverters' reactors and T2s) take them to their current limit for
+    15 ms. Held at it they are current sources, and the SSTs - constant
+    power - pull the backbone down, and block below 0.8 pu. How far it falls
+    turns on the converters' control step: 0.956 pu at the study's 0.1 ms,
+    0.845 at 20 us, and at 5 us 0.64 - every SST blocked, the racks lost, the
+    island at 61 Hz. (Until the converters took their voltages at their
+    sample's middle it collapsed at 0.1 ms too.) At 93 % load it falls to
+    0.966, 0.904 and 0.817 pu, at 85 % to 0.977 and 0.910 pu. Closed by a
+    synchronous breaker - a and b at a zero of their line voltage, c a
+    quarter cycle later - the inrush halves, the backbone stays within
+    0.98-1.02 pu and nothing blocks: close it so, or before the load.
     """
     emt, pcs = _energise_filter(client, quiet)
     en = emt['energise']
     assert en['closed_ms'] == [40.0, 40.0, 40.0] and 0.05 < en['i_peak_ka'] < 0.1
-    assert en['v_rms_min_pu'] < 0.8
-    assert max(c['limited_ms'] for c in pcs) > 20
-    assert {b['label'] for b in emt['converters_blocked']} >= {f'Hall {n} SST rectifier' for n in (1, 2, 3)}
-    assert max(c['f_max_hz'] for c in pcs) > 60.5
+    assert en['v_rms_min_pu'] == pytest.approx(0.956, abs=0.01) and not emt['converters_blocked']
+    assert 10 < max(c['limited_ms'] for c in pcs) < 20        # at their limit: the collapse is a control step away
     emt, pcs = _energise_filter(client, quiet, controlled=True)
     en = emt['energise']
     assert en['controlled'] and en['i_peak_ka'] < 0.04
@@ -2236,16 +2236,17 @@ def test_nine_blocks_dc_bus_fault_on_a_quadrant(client, quiet):
     assert all(abs(x['ik_ka']) < 1e-3 for (k, n), x in c.items() if not n.startswith('Block 5'))
 
 
-@pytest.mark.parametrize('controlled, i_peak_a, limited_ms', [(False, 81, 2.0), (True, 32, 0.0)])
+@pytest.mark.parametrize('controlled, i_peak_a, limited_ms', [(False, 81, 0.0), (True, 32, 0.0)])
 def test_nine_blocks_energising_one_of_three_filters(client, quiet, controlled, i_peak_a, limited_ms):
     """
     The nine blocks' filtering as Phase 48 sized it - 1 Mvar on each of BB2,
     BB5 and BB8 - with BB5's switched on at 40 ms at full load. On three
-    blocks the 1 Mvar filter closed with its poles together took the
-    inverters to their limit for 27 ms and every SST blocked; here each unit
+    blocks the 1 Mvar filter closed with its poles together takes the
+    inverters to their limit for 15 ms, a collapse near; here each unit
     is a third of the island's share, and the 36 PCS carry 87 % of their
     rating: an 81 A inrush, the backbone within 0.99-1.01 pu, the inverters
-    at their limit 2 ms, no SST blocking. A synchronous breaker brings it to
+    within their limit (at a control step of 20 us, at it 0.4 ms), no SST
+    blocking. A synchronous breaker brings it to
     32 A and never touches the limit.
     """
     p = _payload9(40)
