@@ -105,8 +105,8 @@ def test_no_solution_stays_none(client, quiet, starts):
     for v in _rows(p, 'Load'):
         v['p_mw'] = str(float(v['p_mw']) * 50)
     out = _post(client, quiet, p)
-    assert starts == [1]
-    assert out.get('error')
+    assert starts           # once for the study, then for the search for a reason, on copies
+    assert out.get('error') and 'pu wider' not in str(out)
 
 
 def test_only_the_start_differs():

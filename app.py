@@ -1292,6 +1292,7 @@ def simulation():
                     'max_vm_pu': in_data[x].get('max_vm_pu', '1.05'),
                     'max_loading_percent': in_data[x].get('max_loading_percent', '100'),
                     'q_limits': in_data[x].get('q_limits', 'true'),
+                    'keep_islands': in_data[x].get('keep_islands', 'false'),
                 }
                 
                 # Create network

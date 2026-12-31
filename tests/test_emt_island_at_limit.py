@@ -25,3 +25,15 @@ def test_warns_naming_only_those_long_at_their_limit():
     ([], True, False)])
 def test_no_warning(vscs, islanded, generators):
     assert _island_at_limit_warning(vscs, islanded, generators) is None
+
+
+def _rectifier():
+    return SimpleNamespace(label='Rectifier', mode_dc='vm_pu', limited_time=0.0)
+
+
+def test_constant_power_rectifiers_warn_sooner():
+    """The PCS3750C-MV plant with solid-state transformers: 11 ms at the limit was a ride-through at one control step only."""
+    text = _island_at_limit_warning([_vsc('PCS 1', 10.9), _rectifier()], True, False)
+    assert text.startswith('Island: PCS 1 at the current limit for up to 11 ms') and 'switching frequency' in text
+    assert _island_at_limit_warning([_vsc('PCS 1', 2.0), _rectifier()], True, False) is None
+    assert 'switching frequency' not in _island_at_limit_warning([_vsc('PCS 1', 212.3)], True, False)
