@@ -82,3 +82,21 @@ def test_the_rules_are_one_at_the_fundamental(h, cable):
 def test_a_share_outside_0_to_100_is_refused(client, quiet, share):
     with pytest.raises(AssertionError, match='eddy-loss share'):
         _volts(client, quiet, skinEffect=True, transformerEddyPercent=share)
+
+
+def test_a_resonance_is_named_and_nothing_else(client, quiet):
+    """The capacitor bank resonates with the transformer and grid near one of the orders; without it nothing is said."""
+    def study(q_mvar):
+        net = {'0': {**STUDY, 'neglectLoadY': False}, '1': _bus('h', 20), '2': _bus('a', 0.4), '3': _bus('b', 0.4),
+               '4': {**LINE, 'c_nf_per_km': '1', 'c0_nf_per_km': '1'}, '5': {**LOAD, 'p_mw': '0.05', 'q_mvar': '0', 'spectrum': 'defaultload'},
+               '6': {**GRID, 'bus': 'h', 's_sc_max_mva': '100000', 's_sc_min_mva': '100000'}, '7': dict(TRAFO)}
+        if q_mvar:
+            net['8'] = {'typ': 'Capacitor0', 'name': 'c', 'id': 'cell-c', 'userFriendlyName': 'C', 'bus': 'a', 'q_mvar': str(q_mvar),
+                        'loss_factor': '0', 'vn_kv': '0.4', 'step': '1', 'max_step': '1', 'in_service': 'true'}
+        return _post(client, quiet, net)
+    plain = study(0)
+    assert plain['harmonic_analysis']['resonances'] == [] and not any('resonance' in w for w in plain.get('warnings') or [])
+    # Its order is sqrt(S_sc / Q): the transformer gives 1 / 0.06 = 16.7 MVA at 0.4 kV.
+    near = study(16.7 / 7.3 ** 2)
+    assert [r['order'] for r in near['harmonic_analysis']['resonances']] == [7]
+    assert sum('Near a resonance: order 7' in w for w in near['warnings']) == 1

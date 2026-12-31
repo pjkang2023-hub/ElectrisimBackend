@@ -14,6 +14,7 @@ import pf_q_limits
 pf_q_limits.install()            # a generator comes off a reactive limit it need not be at
 import opf_equivalents
 import opf_zip_loads
+import opf_no_solution
 import opf_wider_start
 opf_wider_start.install()        # two more starts for an AC OPF the usual ones do not solve
 import sc_low_voltage
@@ -12923,6 +12924,70 @@ def _contingency_transfer(net_cont, ties, **pf_kwargs):
     return closed
 
 
+def _contingency_own_islands(net_cont, load_mw, static_mw):
+    """
+    The parts an outage cuts off from every grid that have a synchronous
+    generator of their own. Its generators share its load, less what its static
+    generators give, in proportion to their ratings, as their governors would;
+    the largest holds the frequency and takes up the losses. Returns [{gens,
+    gen: the largest, buses}]. A grid-forming PCS's island is not one: it runs by
+    itself already. ``load_mw``, ``static_mw``: {bus: MW} in the base case.
+    """
+    pcs = {rec['index'] for rec in getattr(net_cont, 'electrisim_pcs', None) or [] if rec.get('table') == 'gen'}
+    on = net_cont.gen[net_cont.gen['in_service'].astype(bool)]
+    slack = on['slack'].fillna(False).astype(bool) if 'slack' in on else pd.Series(False, index=on.index)
+    held = set(net_cont.ext_grid.loc[net_cont.ext_grid['in_service'].astype(bool), 'bus'].astype(int)) | set(on.loc[slack, 'bus'].astype(int))
+    # At 0 MW before the outage it is a condenser, or stands still: it has no power to give.
+    machines = on[~on.index.isin(list(pcs)) & (on['p_mw'].astype(float).abs() > 1e-9)]
+    out = []
+    for comp in top.connected_components(top.create_nxgraph(net_cont, respect_switches=True)):
+        comp = {int(b) for b in comp}
+        here = machines[machines['bus'].astype(int).isin(comp)]
+        if comp & held or not len(here) or (len(comp) == 1 and not load_mw.get(min(comp))):
+            continue        # a generator alone at a bus without load has nothing to run for
+        rating = here['sn_mva'].astype(float) if 'sn_mva' in here else pd.Series(np.nan, index=here.index)
+        rating = rating.where(rating > 0).fillna(here['p_mw'].abs()).clip(lower=1e-6)
+        lead = rating.idxmax()
+        if len(here) > 1:
+            need = sum(load_mw.get(b, 0.0) - static_mw.get(b, 0.0) for b in comp)
+            net_cont.gen.loc[here.index, 'p_mw'] = need * rating / rating.sum()
+        if 'slack' not in net_cont.gen:
+            net_cont.gen['slack'] = False
+        net_cont.gen.at[lead, 'slack'] = True
+        out.append({'gen': lead, 'gens': list(here.index), 'buses': comp})
+    return out
+
+
+def _contingency_own_island_rows(net, net_cont, islands):
+    """Each island left on its own generators after the load flow, as (result row, violation)."""
+    rows = []
+    for island in islands:
+        power = net_cont.res_gen.loc[island['gens'], 'p_mw'].astype(float)
+        if not np.isfinite(power).all():
+            continue
+        before, p = float(net.res_gen.loc[island['gens'], 'p_mw'].sum()), float(power.sum())
+        g = island['gen']
+        name = (f"{_contingency_friendly_name(net, net.gen.at[g, 'name'])} at bus "
+                f"{_contingency_friendly_name(net, net.bus.at[net.gen.at[g, 'bus'], 'name'])}")
+        if len(power) > 1:
+            name += f" and {len(power) - 1} more"
+        beyond = ''
+        for i in power.index:
+            high = float(net.gen.at[i, 'max_p_mw']) if 'max_p_mw' in net.gen and pd.notna(net.gen.at[i, 'max_p_mw']) else 0.0
+            if power[i] < -1e-3:
+                beyond = 'more generation than load is left'
+            elif 0 < high < 1e6 and limit_check.above(power[i], high):
+                beyond = f"beyond the {high:g} MW limit of {_contingency_friendly_name(net, net.gen.at[i, 'name'])}"
+        visible = [b for b in island['buses'] if not _electrisim_is_aux(net.bus, b)]
+        text = (f"Island on its own generator: {len(visible)} bus{'es' if len(visible) != 1 else ''} cut off from the grid, "
+                f'fed by {name} ({before:.3f} to {p:.3f} MW)')
+        if beyond:
+            text += f': {beyond}, so it would not hold its frequency'
+        rows.append(({'generator': name, 'buses': len(visible), 'p_before_mw': before, 'p_mw': p, 'within_limits': not beyond},
+                     {'type': 'island', 'element': f'Gen_{name}', 'description': text, 'severity': 'high' if beyond else 'medium'}))
+    return rows
+
+
 def _contingency_gens_beyond_limits(net):
     """The generators the last load flow left outside their reactive limits, furthest first: (name, Q, the limit passed)."""
     out = []
@@ -13103,6 +13168,11 @@ def contingency_analysis(net, contingency_params):
         dc_load_mw = _contingency_dc_load_mw(net)
         transfer = str(contingency_params.get('auto_transfer', 'true')).lower() != 'false'
         ties = _contingency_ties(net) if transfer else []
+        static_mw = {}
+        for i in net.sgen.index[net.sgen['in_service'].astype(bool)] if len(net.sgen) else ():
+            b = int(net.sgen.at[i, 'bus'])
+            static_mw[b] = static_mw.get(b, 0.0) + float(net.res_sgen.at[i, 'p_mw'])
+        keep_islands = str(contingency_params.get('keep_islands', 'false')).strip().lower() in ('true', '1', 'yes')
 
         # Store base case results
         base_case_results = {
@@ -13146,7 +13216,16 @@ def contingency_analysis(net, contingency_params):
                         net_cont, net_cont.electrisim_dc_dc_converters[contingency_case['element_idx']], False)
 
                 # Run power flow for contingency case
-                _electrisim_runpp(net_cont, algorithm='nr', calculate_voltage_angles=True, **pf_q)
+                own = _contingency_own_islands(net_cont, bus_load_mw, static_mw) if keep_islands else []
+                try:
+                    _electrisim_runpp(net_cont, algorithm='nr', calculate_voltage_angles=True, **pf_q)
+                except Exception:
+                    if not own:
+                        raise
+                    # An island its generators cannot carry is lost; the rest of the network still has its load flow.
+                    net_cont.gen.loc[[island['gen'] for island in own], 'slack'] = False
+                    own = []
+                    _electrisim_runpp(net_cont, algorithm='nr', calculate_voltage_angles=True, **pf_q)
                 # A supply lost: the open bus ties close where they would restore it.
                 ties_closed = _contingency_transfer(net_cont, ties, **pf_q) if ties else []
                 if ties_closed:
@@ -13204,6 +13283,8 @@ def contingency_analysis(net, contingency_params):
                             'lost_generation_mw': 0.0,
                         })
                 lost_load += lost_dc
+                own_rows = _contingency_own_island_rows(net, net_cont, own)
+                case_violations.extend(row[1] for row in own_rows)
                 
                 # Check voltage violations
                 if voltage_limits:
@@ -13278,6 +13359,7 @@ def contingency_analysis(net, contingency_params):
                     'lost_dc_load_mw': lost_dc,
                     'lost_generation_mw': lost_gen,
                     'ties_closed': ties_closed,
+                    'own_islands': [row[0] for row in own_rows],
                     'max_loading_percent': max(loadings) if loadings else 0.0,
                     'bus_results': [],
                     'line_results': [],
@@ -13512,6 +13594,24 @@ def _truncate_solver_verbose_log(text: str, max_chars: int = 750_000) -> str:
     if len(text) <= max_chars:
         return text
     return text[:max_chars] + "\n\n… [output truncated — reduce diagram size or keep Suppress warnings enabled]\n"
+
+
+def _opf_solve_quietly(delta, trafo_model, trafo_loading, ac_line_model, calculate_voltage_angles):
+    """The study's AC OPF as a function of the network alone: a flat start, then the transformers' angles, then wider limits."""
+    def once(net):
+        opf_zip_loads.solve(net, lambda: pp.runopp(
+            net, verbose=False, suppress_warnings=True, delta=delta, trafo_model=trafo_model, trafo_loading=trafo_loading,
+            ac_line_model=ac_line_model, calculate_voltage_angles=calculate_voltage_angles, init='flat'), lambda *_: None)
+
+    def solve(net):
+        try:
+            return once(net)
+        except pp.auxiliary.OPFNotConverged:
+            start = opf_wider_start.phase_start if opf_wider_start.has_phase_shift(net) and calculate_voltage_angles \
+                else opf_wider_start.wider_start
+            with start():
+                return once(net)
+    return solve
 
 
 def optimalPowerFlow(net, opf_params):
@@ -14028,6 +14128,17 @@ def optimalPowerFlow(net, opf_params):
         if shortfalls:
             # Not the solver's fault: no dispatch exists. Said first, ahead of the solver tips.
             exc_text = ' '.join(shortfalls) + '\n\n' + exc_text
+        no_solution = ''
+        if not shortfalls and opf_type == 'ac' and isinstance(e, OPFNotConverged):
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    no_solution = opf_no_solution.reason(net, _opf_solve_quietly(
+                        delta, trafo_model, trafo_loading, ac_line_model, calculate_voltage_angles),
+                        lambda table, i: get_element_display_name(net, table, i))
+            except Exception as err:        # noqa: BLE001 - a reason is an extra; the failure is reported either way
+                print(f'OPF: no reason found for the failure: {type(err).__name__}: {err}')
+        if no_solution:
+            exc_text = no_solution + '\n\n' + exc_text
         if isinstance(e, OPFNotConverged) or "did not converge" in exc_text.lower():
             exc_text += (
                 "\n\nTips:\n"
@@ -14070,6 +14181,8 @@ def optimalPowerFlow(net, opf_params):
         # suppressed outside debugging).
         if shortfalls:
             diagnostic_response["diagnostic"]["general_error"] = ' '.join(shortfalls)
+        elif no_solution:
+            diagnostic_response["diagnostic"]["general_error"] = no_solution
 
         if solver_verbose_text.strip():
             diagnostic_response["solver_verbose_log"] = _truncate_solver_verbose_log(solver_verbose_text)

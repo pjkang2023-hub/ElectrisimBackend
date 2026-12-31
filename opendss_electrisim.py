@@ -1,6 +1,7 @@
 import opendssdirect as dss
 from typing import List, Optional
 import cmath
+import copy
 import math
 import json
 import random
@@ -633,7 +634,7 @@ def _opendss_take_seed_load_flow(base_result, pp_out, drawn_data, note):
             row.update({k: v for k, v in src.items() if k not in ('name', 'id') and not isinstance(v, (dict, list))})
             bus = pp_bus.get(str(bus_of.get(str(row.get('name'))))) or {}
             row.update({k: bus[k] for k in ('vm_pu', 'va_degree') if k in row and k not in src and k in bus})
-    stale = ('The load flow did not converge', 'OpenDSS load flow did not converge')
+    stale = ('The load flow did not converge', 'OpenDSS load flow did not converge', 'OpenDSS found no load flow of its own')
     kept = [w for w in base_result.get('warnings') or []
             if not str(w).startswith(stale) and not (str(w).startswith("Load '") and ' draws ' in str(w))]
     base_result['warnings'] = kept + [note]
@@ -1597,6 +1598,40 @@ SET_POINTS_FREE_NOTE = (
     "from the voltage set on it. Compare with the load flow (pandapower).")
 
 
+SEEDED_LABEL = "generators as sources at Electrisim's load-flow operating point"
+SEEDED_NOTE = (
+    "OpenDSS found no load flow of its own that holds the generators' voltage set-points. These results are its solution with "
+    "each voltage-controlled generator and the external grid set to deliver the P and Q of Electrisim's load flow (pandapower): "
+    "OpenDSS's network gives the same voltages within {:.4f} pu{}. This checks that load flow; it is not an independent one.")
+SEEDED_MATCH_PU = 0.02        # further apart, it is another solution or another network
+
+
+def _opendss_solve_seeded(dss_mod, execute_dss_command, drawn_data, frequency, generators_dict, loadmodel):
+    """
+    The circuit solved with its generators at Electrisim's operating point:
+    {'worst': the largest difference in voltage}, or None where that finds no
+    solution or another one, which is then no better than OpenDSS's own.
+    """
+    seeded, why, pp_out = _opendss_seed_generators_from_pandapower(
+        dss_mod, execute_dss_command, drawn_data, frequency, generators_dict)
+    if not seeded:
+        print(f"[OpenDSS] Generators not set from Electrisim's load flow: {why}")
+        return None
+    # The loads as constant impedance first: a linear solve, close to the solution.
+    execute_dss_command('set LoadModel=Admittance')
+    execute_dss_command('solve')
+    execute_dss_command(f'set LoadModel={loadmodel}')
+    execute_dss_command('solve')
+    if not (_opendss_circuit_converged(dss_mod) and dss_mod.Solution.Converged()):
+        print("[OpenDSS] No solution from Electrisim's operating point")
+        return None
+    worst = _opendss_seed_mismatch(dss_mod, pp_out)
+    if worst and worst[0] > SEEDED_MATCH_PU:
+        print(f"[OpenDSS] Electrisim's load flow not reproduced: {worst}")
+        return None
+    return {'worst': worst}
+
+
 def _opendss_queue_unheld_plan(plans, plan):
     """The first attempt that converged without holding the set-points goes last, to be taken as it is."""
     if plan.get('unheld') and not any(p.get('set_points_free') for p in plans):
@@ -1856,6 +1891,27 @@ def _collect_voltage_bases_from_in_data(in_data, BusbarsDictVoltage):
             except (TypeError, ValueError):
                 pass
     return sorted(levels, reverse=True)
+
+def _opendss_correct_bus_bases(dss_mod, execute_dss_command, in_data):
+    """
+    OpenDSS gives a bus the voltage base nearest its no-load voltage. Where a
+    transformer's tap or another level lies between, that is a neighbour's:
+    case14's 12 kV bus held at 1.09 pu had 14 kV and read 0.93 pu. A bus drawn
+    with a level between half and twice that has the drawn one, as in pandapower.
+    """
+    drawn = {}
+    for el in in_data.values():
+        if isinstance(el, dict) and str(el.get('typ', '')).startswith('Bus') and not _opendss_is_dc_typ(el.get('typ', '')):
+            kv = _opendss_float(el.get('vn_kv'), 0.0)
+            if kv > 0 and el.get('name'):
+                drawn[_sanitize_opendss_name(el['name']).lower()] = kv
+    for bus in list(dss_mod.Circuit.AllBusNames()):
+        kv = drawn.get(bus.lower())
+        dss_mod.Circuit.SetActiveBus(bus)
+        base = float(dss_mod.Bus.kVBase() or 0.0) * math.sqrt(3)
+        if kv and base > 0 and abs(base - kv) > 0.005 * kv and 0.5 < base / kv < 2.0:
+            execute_dss_command(f'SetkVBase Bus={bus} kVLL={kv:g}')
+
 
 def _resolve_external_grid_basekv(in_data, bus_basekv, slack_bus=None):
     """Use transformer HV rating when slack bus vn_kv was imported at LV level.
@@ -2415,8 +2471,9 @@ def create_other_elements(in_data, dss, BusbarsDictVoltage, BusbarsDictConnectio
         if vb_list:
             execute_dss_command('set voltagebases=[' + ','.join(str(v) for v in vb_list) + ']')
         execute_dss_command('calcv')
-    except Exception:
-        pass
+        _opendss_correct_bus_bases(dss, execute_dss_command, in_data)
+    except Exception as e:
+        print(f'[OpenDSS] Voltage bases: {type(e).__name__}: {e}')
 
     return (LinesDict, LinesDictId, LoadsDict, LoadsDictId, TransformersDict, TransformersDictId,
             Transformers3WDict, Transformers3WDictId,
@@ -6099,6 +6156,9 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
     # needs the same fallbacks - the transmission grid's does not converge with
     # Normal from a flat start, only with Newton.
     plan_queue = _opendss_snapshot_solve_plans(algorithm, max_iterations)
+    # Monte Carlo moves the loads away from the operating point the generators would be set to.
+    drawn_data = None if monte_carlo_mode else copy.deepcopy(in_data)
+    seed_result = None
     monte_carlo_snapshot_failed = False
     build_attempt = 0
     zero_power_rebuild_done = False
@@ -6186,6 +6246,8 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                         entry = monte_carlo_line_samples.setdefault(
                             line_key, {'id': sample['id'], 'name': sample['name'], 'values': []})
                         entry['values'].append(sample['loading_percent'])
+            elif plan.get('seed_from_pandapower'):
+                seed_result = _opendss_solve_seeded(dss, execute_dss_command, drawn_data, frequency, gens_for_solve, loadmodel)
             else:
                 _opendss_solve_snapshot_plan(dss, execute_dss_command, plan, gens_for_solve)
                 _opendss_queue_unheld_plan(plan_queue, plan)
@@ -6229,8 +6291,17 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                 break
 
             solution_usable = _opendss_circuit_has_usable_solution(dss)
-            if converged and solution_usable and not (plan.get('unheld') or plan.get('loop_lost')):
+            if plan.get('seed_from_pandapower'):
+                if seed_result is not None:
+                    break
+                solution_usable = False
+            elif converged and solution_usable and not (plan.get('unheld') or plan.get('loop_lost')):
                 break
+            elif plan.get('pv_q_loop') and drawn_data is not None and GeneratorsDict:
+                # OpenDSS has no solution of its own that holds the set-points: Electrisim's, for it to confirm or not.
+                plan_queue.insert(build_attempt + 1, {
+                    'label': SEEDED_LABEL, 'algorithm': 'Normal', 'max_iterations': max(200, plan['max_iterations']),
+                    'gen_vminpu': None, 'seed_from_pandapower': True})
             if solution_usable and usable_plan is None:
                 usable_plan = dict(plan)
 
@@ -6258,7 +6329,11 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
      StoragesDict, StoragesDictId, PVSystemsDict, PVSystemsDictId, ExternalGridsDict, ExternalGridsDictId,
      circuit_source_element_name) = element_dicts
 
-    if plan.get('set_points_free'):
+    if seed_result is not None and plan.get('seed_from_pandapower'):
+        off, bus = (seed_result['worst'] or (0.0, ''))[:2]
+        name = _monte_carlo_labels(in_data).get(str(bus), bus)
+        _opendss_warn(SEEDED_NOTE.format(off, f' (bus {name}), so the two models of the network differ a little' if off > 0.005 else ''))
+    elif plan.get('set_points_free'):
         _opendss_warn(SET_POINTS_FREE_NOTE)
     elif plan.get('loop_lost') and dss.Solution.Converged():
         _opendss_warn("OpenDSS found no solution that holds the generators' voltage set-points: these results are "
@@ -6382,6 +6457,14 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
                 except Exception:
                     pass
                 idx = dss.Circuit.NextPCElement() if is_pc else dss.Circuit.NextPDElement()
+        # The sources standing in for generators, which OpenDSS does not list among them.
+        for gen_name in GeneratorsDict.values() if seed_result is not None else ():
+            if dss.Circuit.SetActiveElement(f'Vsource.{gen_name}_emf') < 0:
+                continue
+            p_mw, q_mvar = _opendss_ckt_pq_mw(dss.CktElement.Powers(), 0)
+            total = bus_pq_kw.setdefault(dss.CktElement.BusNames()[0].split('.')[0].lower(), [0.0, 0.0])
+            total[0] += p_mw * 1000.0
+            total[1] += q_mvar * 1000.0
     except Exception:
         pass
 
@@ -6749,6 +6832,9 @@ def powerflow(in_data, frequency, mode, algorithm, loadmodel, max_iterations, to
             
             # Check if the generator is enabled
             is_enabled = dss.CktElement.Enabled()
+            if not is_enabled and seed_result is not None:
+                # Set to Electrisim's operating point: a source stands in its place.
+                is_enabled = dss.Circuit.SetActiveElement(f"Vsource.{gen_name}_emf") >= 0 and dss.CktElement.Enabled()
             
             if is_enabled:
                 # Get generator powers (solution values; Model 1 = constant P,Q so these match setpoint)
@@ -7572,6 +7658,68 @@ def _set_harmonic_charging(execute_dss_command, rows, h):
         execute_dss_command(f'Edit Transformer.{name} %imag={imag * h * h:.9g}')
 
 
+# An order counts as near a resonance where its voltage is this large, % of the fundamental, and changes by this share when
+# every line's and transformer's reactance is 5 % larger. Away from one it follows the reactances, by 5 % at most.
+HARMONIC_RESONANCE_PERCENT = 1.0
+HARMONIC_RESONANCE_SHIFT = 1.05
+HARMONIC_RESONANCE_CHANGE = 0.2
+
+
+def _harmonic_reactances(dss, lines, transformers):
+    """What HARMONIC_RESONANCE_SHIFT changes: ([(line, X1, X0)], [(transformer, {Xhl, Xht, Xlt})])."""
+    line_rows, trafo_rows = [], []
+    for name in lines:
+        dss.Lines.Name(name)
+        line_rows.append((name, dss.Lines.X1(), dss.Lines.X0()))
+    for name in transformers:
+        dss.Transformers.Name(name)
+        keys = ('Xhl', 'Xht', 'Xlt') if dss.Transformers.NumWindings() == 3 else ('Xhl',)
+        trafo_rows.append((name, {k: float(dss.Properties.Value(k)) for k in keys}))
+    return line_rows, trafo_rows
+
+
+def _harmonic_resonances(dss, execute_dss_command, orders, bus_v, fund_v, reactances, set_order, monitors):
+    """
+    The orders near a resonance: each solved once more with every reactance a
+    little larger. [{order, bus, percent, shifted_percent}], one bus an order, the
+    one that moves most. ``set_order(h)`` sets what else depends on the order.
+    """
+    k = HARMONIC_RESONANCE_SHIFT
+    for name, x1, x0 in reactances[0]:
+        execute_dss_command(f'Edit Line.{name} X1={x1 * k:.9g} X0={x0 * k:.9g}')
+    for name, values in reactances[1]:
+        execute_dss_command(f'Edit Transformer.{name} ' + ' '.join(f'{key}={x * k:.9g}' for key, x in values.items()))
+    dss.Monitors.ResetAll()
+    for h in orders:
+        set_order(h)
+        execute_dss_command(f'set harmonics=[{h}]')
+        execute_dss_command('solve')
+    dss.Monitors.SaveAll()
+    other = {}
+    for monitor, bus in monitors:
+        dss.Monitors.Name(monitor)
+        if dss.Monitors.SampleCount() != 2 * len(orders):
+            continue
+        for h, v in zip(orders, list(dss.Monitors.Channel(1))[1::2]):
+            v = abs(v) * math.sqrt(3) / 1000.0
+            if v > other.get((bus, h), 0.0):
+                other[(bus, h)] = v
+    out = []
+    for h in orders:
+        worst = None
+        for bus, by_order in bus_v.items():
+            v1, v, w = fund_v.get(bus, 0.0), by_order.get(h, 0.0), other.get((bus, h))
+            if v1 < 0.001 or w is None or max(v, w) / v1 * 100.0 < HARMONIC_RESONANCE_PERCENT:
+                continue
+            change = abs(v - w) / max(v, w)
+            if change >= HARMONIC_RESONANCE_CHANGE and (worst is None or abs(v - w) / v1 > worst[0]):
+                worst = (abs(v - w) / v1, {'order': h, 'bus': bus, 'percent': round(v / v1 * 100.0, 3),
+                                           'shifted_percent': round(w / v1 * 100.0, 3)})
+        if worst:
+            out.append(worst[1])
+    return out
+
+
 def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterations,
                       tolerance, controlmode, harmonics, neglect_load_y=False,
                       export_commands=False, skin_effect=False, transformer_eddy_percent=None):
@@ -7925,14 +8073,18 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
     try:
         trafo_names = list(TransformersDict.values()) + list(Transformers3WDict.values())
         charging = _harmonic_charging(dss, trafo_names)
+        rows = _harmonic_resistances(dss, in_data, LinesDict, trafo_names) if skin_effect else ([], [])
+
+        def set_order(h):
+            _set_harmonic_resistances(execute_dss_command, rows, h, eddy)
+            _set_harmonic_charging(execute_dss_command, charging, h)
+
         if skin_effect or charging:
             # Each order on its own, its resistances and charging set first. Every solve samples the fundamental's
             # saved voltages before its own order.
             sampled_orders = [n for h in all_harmonics if h > 1 for n in (1, h)]
-            rows = _harmonic_resistances(dss, in_data, LinesDict, trafo_names) if skin_effect else ([], [])
             for h in sampled_orders[1::2]:
-                _set_harmonic_resistances(execute_dss_command, rows, h, eddy)
-                _set_harmonic_charging(execute_dss_command, charging, h)
+                set_order(h)
                 execute_dss_command(f'set harmonics=[{h}]')
                 execute_dss_command('solve')
         else:
@@ -8023,6 +8175,16 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
         except Exception as e:
             print(f"[OpenDSS][HARMONICS] Error reading line current monitor for {dss_line_name}: {e}")
 
+    resonant = []
+    try:
+        resonant = _harmonic_resonances(
+            dss, execute_dss_command, [h for h in harmonic_orders if h > 1], bus_harmonic_v, fund_bus_v,
+            _harmonic_reactances(dss, LinesDict.values(), trafo_names), set_order,
+            [(f'mon_{name}' if kind == 'Line' and terminal == 1 else f'mon_{name}_t{terminal}', bus)
+             for kind, name, terminal, bus in elem_terminal_to_bus])
+    except Exception as e:
+        print(f"[OpenDSS][HARMONICS] Resonance check left out: {type(e).__name__}: {e}")
+
     # Debug: print collected harmonic data
     for bk in list(bus_harmonic_v.keys())[:3]:
         print(f"[OpenDSS][HARMONICS] bus_harmonic_v[{bk}] = {bus_harmonic_v[bk]}")
@@ -8105,6 +8267,16 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
     }
     if skin_effect:
         base_result["harmonic_analysis"]["transformerEddyPercent"] = eddy
+    base_result["harmonic_analysis"]["resonances"] = resonant
+    if resonant:
+        labels = _monte_carlo_labels(in_data)
+        said = '; '.join(f"order {r['order']} at bus {labels.get(r['bus'], r['bus'])}, {r['percent']:.3g} % as entered and "
+                         f"{r['shifted_percent']:.3g} % with 5 % more reactance" for r in resonant[:5])
+        more = f" and {len(resonant) - 5} more order{'s' if len(resonant) > 6 else ''}" if len(resonant) > 5 else ''
+        base_result['warnings'] = list(base_result.get('warnings') or []) + [
+            f'Near a resonance: {said}{more}. There the voltage hangs on small differences in the network data and on how '
+            "resistance rises with frequency, and another program's can differ as much. Take those orders, and the THD they "
+            'dominate, as indicative; check the capacitor banks, cable capacitances and transformer data entered.']
     if export_commands:
         existing_text = base_result.get("opendss_commands", "")
         harmonic_text = "\n".join(["# --- HARMONIC ANALYSIS ---"] + opendss_commands) if opendss_commands else ""
