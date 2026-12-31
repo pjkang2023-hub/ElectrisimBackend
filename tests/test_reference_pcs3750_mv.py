@@ -19,7 +19,13 @@ Sizing (load flow):
   load bus, past even that;
 - the utility at 0.95 / 1.05 pu: the 505 V grid-side buses inside 444-555 V;
   at 0.95 the rectifiers are current-limited and the batteries make up 0.36 MW;
-- the GS1.1 full (1,490 V) or at the 815 V floor: the same load flow.
+- the GS1.1 full (1,490 V) or at the 815 V floor: the same load flow;
+- the SSTs' current limit 1.0 pu, not the usual 1.2: at full load they draw
+  0.94 pu. With 1.2, one inverter lost on the island at full load took the
+  island with it - in PSCAD, and here with the controls sampled every 50 or
+  20 us, though not at the study's 0.1 ms: the other eleven at their limit,
+  the SSTs' constant power pulling the backbone down. With 1.0 it rides
+  through in both, the links down to 49.3 kV.
 
 Protection (Phase 27): the breakers on the drawn diagram - each transformer's,
 each backbone cable's two ends, each hall feeder's, a DC breaker per GS1.1 -
@@ -1086,10 +1092,12 @@ def test_emt_backbone_cable_fault_ridden_through(client, quiet, ride_through, ho
       and stay out - the buffers carry the halls until they empty;
     - both: the SSTs pause from 21 to 74 ms, resume as their links recharge
       and ramp back over 0.2 s; the buffers hold the racks meanwhile and hand
-      back; the inverters come off their limit and every hall settles.
+      back; the inverters come off their limit and every hall settles. The
+      run is long enough for the hand-back, a step of 37 V some 200 ms after
+      the clearing, to be over well before its last quarter.
     """
     emt = _emt_line_fault(client, quiet, buffers=hold_up is not None, ride_through=ride_through, hold_up=hold_up,
-                          duration_ms='300')
+                          duration_ms='400')
     loads = {ld['label']: ld for ld in emt['loads']}
     conv = {c['label']: c for c in emt['converters']}
     blocked = {b['label'] for b in emt['converters_blocked']}
@@ -1116,7 +1124,7 @@ def test_emt_backbone_cable_fault_ridden_through(client, quiet, ride_through, ho
 # --- A second earthing source (Phase 30) -----------------------------------------------------------
 
 @pytest.mark.parametrize('zigzags, i_a', [(('Zigzag breaker', 'Zigzag 2 breaker'), 367), (('Zigzag 2 breaker',), 367),
-                                          ((), 6.5)])
+                                          ((), None)])
 def test_emt_backbone_earth_fault_needs_a_zigzag(client, quiet, zigzags, i_a):
     """
     Phase a to ground on backbone 2 for 100 ms, in EMT. Both zigzags: 367 A,
@@ -1125,8 +1133,10 @@ def test_emt_backbone_earth_fault_needs_a_zigzag(client, quiet, zigzags, i_a):
     alone limited). ZZ2 alone - after a failed breaker at BB1 has opened ZZ1's
     with the rest of its switchboard - 367 A too, inside its 400 A rating: a second
     earthing source keeps the backbone grounded, and its relays seeing its
-    earth faults. Neither: 6.5 A, the cables' capacitance, which nothing
-    detects, and the backbone left displaced after the fault clears.
+    earth faults. Neither: the healthy phases at the line voltage, and the
+    inverters block some 5 ms into the fault, the island lost. (With the SSTs' limit at 1.2 pu
+    they blocked first at the study's 0.1 ms control step, and the inverters
+    held 6.5 A, the cables' capacitance; at 20 us the island was lost too.)
     """
     with open(os.path.join(HERE, 'reference', f'{GRID}.diagram_payload.json'), encoding='utf-8') as fh:
         p = json.load(fh)
@@ -1140,13 +1150,14 @@ def test_emt_backbone_earth_fault_needs_a_zigzag(client, quiet, zigzags, i_a):
     with quiet():
         emt = json.loads(client.post('/', json=p).get_data(as_text=True))['emt']
     (phase_a,) = emt['ac']['fault']['phases']
-    assert phase_a['i_sym_ka'] * 1e3 == pytest.approx(i_a, rel=0.03)
     backbone = next(b for b in emt['ac']['buses'] if b['label'] == 'Load backbone 2')
     if zigzags:
+        assert phase_a['i_sym_ka'] * 1e3 == pytest.approx(i_a, rel=0.03)
         assert phase_a['i_sym_ka'] / len(zigzags) < 0.4             # within each zigzag's 400 A (they share it)
         assert backbone['v_rms_final_pu'] < 1.05
     else:
-        assert backbone['v_rms_final_pu'] > 1.4
+        assert backbone['v_rms_final_pu'] < 0.05 and phase_a['i_sym_ka'] < 0.01
+        assert sum('GFM' in b['label'] for b in emt['converters_blocked']) == 12
 
 
 @pytest.mark.parametrize('case, backbone_a', [('max', 406), ('min', 372)])
@@ -1742,29 +1753,23 @@ def _energise_filter(client, quiet, controlled=False, load=1.0):
 def test_energising_the_filter_on_the_island(client, quiet):
     """
     The backbone filter (Section 6w) switched on with the island at full
-    load, its breaker's three poles together: NOT a safe operation. Its
-    inrush, some 66 A before the collapse, is small - its reactor holds it -
-    but the inverters run at 0.95 of their rating with a 1.2
-    limit: the inrush and the bus's ringing (near 460 Hz, the filter against
-    the inverters' reactors and T2s) take them to their current limit.
-    Held at it they are current sources, and the SSTs - constant
-    power - pull the backbone down, and block below 0.8 pu: 0.776 pu at the study's
-    0.1 ms control step, 0.677 at 20 us and 0.630 at 5 us - every SST
-    blocked, the island at 61 Hz. (Until the grid-forming limiter carried
-    the voltage a sample ahead it rode through at 0.1 ms, at 0.956 pu, and
-    collapsed at 5 us only.) At 85 % load it holds: 0.893, 0.885 and
-    0.885 pu. At 93 % it is marginal, and the control step decides: it
-    collapses at 0.1 ms, 20 us and 5 us and just holds at 2.5 us, at
-    0.798 pu. Closed by a
-    synchronous breaker - a and b at a zero of their line voltage, c a
-    quarter cycle later - the inrush halves, the backbone stays within
-    0.98-1.02 pu and nothing blocks: close it so, or before the load.
+    load, its breaker's three poles together. Its inrush is small - its
+    reactor holds it - but the inverters run at 0.95 of their rating with a
+    1.2 limit: the inrush and the bus's ringing (near 460 Hz, the filter
+    against the inverters' reactors and T2s) take them to their current
+    limit for some 8 ms. With the SSTs' own limit at 1.0 pu the backbone
+    holds: 0.954 pu at the study's 0.1 ms control step, 0.943 at 20 us, 0.941 at 5 us.
+    With the SSTs' limit at 1.2 pu it did not: they pulled the backbone down
+    and blocked below 0.8 pu - 0.776, 0.677 and 0.630 pu at 0.1 ms, 20 and
+    5 us. Closed by a synchronous breaker - a and b at a zero of their line
+    voltage, c a quarter cycle later - the inrush halves and the backbone
+    stays within 0.98-1.02 pu.
     """
     emt, pcs = _energise_filter(client, quiet)
     en = emt['energise']
     assert en['closed_ms'] == [40.0, 40.0, 40.0] and 0.05 < en['i_peak_ka'] < 0.1
-    assert en['v_rms_min_pu'] == pytest.approx(0.776, abs=0.02) and len(emt['converters_blocked']) == 6
-    assert max(c['limited_ms'] for c in pcs) > 20 and max(c['f_max_hz'] for c in pcs) > 60.5
+    assert en['v_rms_min_pu'] == pytest.approx(0.954, abs=0.015) and not emt['converters_blocked']
+    assert max(c['limited_ms'] for c in pcs) < 15 and max(c['f_max_hz'] for c in pcs) < 60.1
     emt, pcs = _energise_filter(client, quiet, controlled=True)
     en = emt['energise']
     assert en['controlled'] and en['i_peak_ka'] < 0.04
