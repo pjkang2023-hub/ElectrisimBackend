@@ -314,11 +314,11 @@ def _emt(client, design, **params):
 def test_emt_three_phase_fault_ridden_through(client):
     """
     EMT, a bolted three-phase fault on switchboard MVA for 80 ms: the converters current-limit and nothing blocks;
-    1.11 kA symmetrical - the owner's ~1.1 kA - against IEC's 1.50 kA with every converter at its limit.
+    1.14 kA symmetrical - the owner's ~1.1 kA - against IEC's 1.50 kA with every converter at its limit.
     """
     emt = _emt(client, 'ring', ac_fault_bus='MVA', ac_fault_type='abcg', ac_fault_resistance_ohm='0.001')
     assert not emt['converters_blocked']
-    assert emt['ac']['fault']['phases'][0]['i_sym_ka'] == pytest.approx(1.107, abs=0.02)
+    assert emt['ac']['fault']['phases'][0]['i_sym_ka'] == pytest.approx(1.140, abs=0.02)
 
 
 def test_emt_earth_fault_through_resistance_ridden_through(client):
@@ -496,12 +496,12 @@ def test_emt_board_fault_collapses_the_whole_island(client):
     assert all(bus[b]['v_rms_min_pu'] < 0.01 for b in ('SOFC1A', 'SOFC2B', 'MVA', 'MVB', 'BESS1', 'BESS2'))
 
 
-@pytest.mark.parametrize('limit, recovers', [(1.2, False), (1.3, True)])
+@pytest.mark.parametrize('limit, recovers', [(1.2, False), (1.4, True)])
 def test_emt_recovery_needs_pcs_short_time_current(client, limit, recovers):
     """
-    After that board fault clears, the island recovers only if the PCS can give some 1.3 pu: at 1.2 pu they stay in
-    current limit (the boards at 0.935 pu, 3 % unbalance, 400 ms after), at 1.3 pu they leave it with the fault and
-    the boards return to 0.96 pu balanced. The workbook's 1.1 pu (ASSUMED) latches too. Model-dependent (Electrisim's
+    After that board fault clears, the island recovers only if the PCS can give some 1.4 pu: at 1.2 pu they stay in
+    current limit (the boards at 0.935 pu, 3 % unbalance, 400 ms after), at 1.4 pu they leave it with the fault and
+    the boards return to 0.96 pu balanced. 1.3 pu is marginal: they recover at a control step of 0.1 ms, not at 20 us. The workbook's 1.1 pu (ASSUMED) latches too. Model-dependent (Electrisim's
     averaged grid-forming PCS, generic grid-following SOFC inverters): the PCST5500's short-time current and its
     recovery from current limit are vendor questions.
     """

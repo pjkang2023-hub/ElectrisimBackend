@@ -225,10 +225,10 @@ def test_black_start_fault_levels(client, design, state, bus, i_ka):
     assert _bus_ka(design, out)[bus] == pytest.approx(i_ka, abs=3e-3)
 
 
-@pytest.mark.parametrize('design, i3, iag0', [('ring10', 1.025, 0.826), ('revc2', 1.063, 0.897)])
+@pytest.mark.parametrize('design, i3, iag0', [('ring10', 1.055, 0.826), ('revc2', 1.095, 0.897)])
 def test_emt_faults_ridden_through(client, design, i3, iag0):
     """
-    EMT on MVA, 80 ms: three-phase bolted 1.03 kA (ring) and 1.06 kA (Rev C.2) in phase a; phase a to earth through
+    EMT on MVA, 80 ms: three-phase bolted 1.06 kA (ring) and 1.10 kA (Rev C.2) in phase a; phase a to earth through
     50 ohm 0.15 kA; bolted to earth 0.83 / 0.90 kA, the NERs' 1.0 kA less the converters' and zig-zags' impedance.
     Nothing blocks - the batteries at 1,300 V (Q1).
     """
@@ -302,14 +302,16 @@ def test_revc2_mva_lost_halls_on_cord_b(client):
 from test_reference_c003 import _emt_with      # noqa: E402
 
 
-@pytest.mark.parametrize('design, bus, limit, recovers', [('revc2', 'SOFC1A', 1.1, True), ('ring10', 'MVA', 1.3, False),
-                                                         ('ring10', 'MVA', 1.5, True)])
+@pytest.mark.parametrize('design, bus, limit, recovers', [('revc2', 'SOFC1A', 1.1, False), ('revc2', 'SOFC1A', 1.2, True),
+                                                         ('ring10', 'MVA', 1.5, False), ('ring10', 'MVA', 1.6, True)])
 def test_emt_board_fault_recovery(client, design, bus, limit, recovers):
     """
-    A bolted three-phase fault for 100 ms on a board: every board goes to zero, as before. Rev C.2 recovers even at
-    the workbook's 1.1 pu - the PCS leave current limit 15 ms after the fault and MVA returns to 0.965 pu, balanced
-    (Rev C.1 needed 1.3 pu at 35.6 MW). The ring does not at 1.1-1.3 pu: its PCS stay in limit (at 1.3 pu still after
-    1 s), MVA at 0.88 pu and unbalanced; at 1.5 pu they recover (0.953 pu). Model-dependent (averaged grid-forming
+    A bolted three-phase fault for 100 ms on a board: every board goes to zero, as before. Rev C.2 needs
+    1.2 pu: the PCS leave current limit 10 ms after the fault and MVA returns to 0.961 pu, balanced. At the workbook's
+    1.1 pu they stay in limit, still after 1 s. The ring needs 1.6 pu (0.949 pu); at 1.5 pu its PCS stay in limit, MVA
+    at 0.88 pu and unbalanced, and within 1 s SOFC inverters block. A control step of 20 us gives the same. (Until the
+    converters took their voltages at their sample's middle, Rev C.2 seemed to recover at 1.1 pu and the ring at 1.5:
+    the grid-following inverters drew reactive power they did not report.) Model-dependent (averaged grid-forming
     PCS, generic grid-following inverters): the PCST5500's short-time current and recovery are vendor questions.
     """
     emt, bus_res, conv = _emt_with(client, design, pcs_limit=limit, ac_fault_bus=bus, ac_fault_type='abcg',
@@ -318,9 +320,9 @@ def test_emt_board_fault_recovery(client, design, bus, limit, recovers):
     assert all(bus_res[b]['v_rms_min_pu'] < 0.01 for b in ('MVA', 'MVB'))
     pcs = conv['PCS1 PCST5500']
     if recovers:
-        assert pcs['limited_ms'] < 120 and bus_res['MVA']['vuf_end_percent'] < 0.1 and bus_res['MVA']['v_rms_final_pu'] > 0.95
+        assert pcs['limited_ms'] < 120 and bus_res['MVA']['vuf_end_percent'] < 0.1 and bus_res['MVA']['v_rms_final_pu'] > 0.945
     else:
-        assert pcs['limited_ms'] > 400 and bus_res['MVA']['vuf_end_percent'] > 1.0 and bus_res['MVA']['v_rms_final_pu'] < 0.9
+        assert pcs['limited_ms'] > 400 and bus_res['MVA']['vuf_end_percent'] > 1.0 and bus_res['MVA']['v_rms_final_pu'] < 0.94
 
 
 def test_emt_ring_recovers_with_the_sofc_carrying_reactive_power(client, monkeypatch):

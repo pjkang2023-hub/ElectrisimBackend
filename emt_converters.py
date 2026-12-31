@@ -81,6 +81,11 @@ def _power(v, i):
     return float(np.dot(v, i))
 
 
+def _reactive_power(v, i):
+    """Instantaneous reactive power of three phases, positive out of a source whose current lags."""
+    return float((v[1] - v[2]) * i[0] + (v[2] - v[0]) * i[1] + (v[0] - v[1]) * i[2]) / SQ3
+
+
 def _breakpoint(state):
     """An event that changes nothing: it lands the time grid on a controller's sample."""
 
@@ -486,9 +491,11 @@ class Vsc:
             t_s, dt = self.t_next, self.t_sample                 # its sample, on its own clock
         else:
             t_s, dt = t, elapsed
-        # Measured at the angle of their own time; the PLL then moves it on.
+        # Measured at the angle of their own time - its currents now, its voltages, a mean over the sample,
+        # half a sample back; the PLL then moves it on. Both at the same angle set the PLL that half sample
+        # behind, and the converter drew P tan(w t_sample / 2) of reactive power it did not see.
         theta = self.theta + self.w * dt
-        v_d, v_q = park(v, theta)
+        v_d, v_q = park(v, theta if self.t_sample is None else theta - 0.5 * self.w * dt)
         i_d, i_q = park(i, theta)
         self.int_pll += self.ki_pll * v_q * dt
         self.w = self.w0 + self.kp_pll * v_q + self.int_pll
@@ -682,10 +689,18 @@ class GridFormingVsc(Vsc):
         i_o = (self.i_ph0 - 1j * self.w0 * self.c_f * self.v_ph0) * np.exp(-1j * self.th_e)
         self.v_loop.update(int_d=(1.0 - ff_gain) * float(i_o.real), int_q=(1.0 - ff_gain) * float(i_o.imag))
 
+    def _park_v(self, v, theta):
+        """
+        Its bus's voltages in its frame. Sampled, they are a mean over the sample, half a sample behind theta: at
+        theta itself its current limit's |e - v| was out by w t_sample / 2 of v, across a reactor of 0.15 pu some
+        0.1 pu of current.
+        """
+        return park(v, theta if self.t_sample is None else theta - 0.5 * self.w_gf * self.t_sample)
+
     def _voltage_loop(self, state, theta, v, i, e_mag, v_dc, dt):
         loop = self.v_loop
         w = self.w_gf
-        v_d, v_q = park(v, theta)
+        v_d, v_q = self._park_v(v, theta)
         i_d, i_q = park(i, theta)
         i_c = np.array([state.i_rl[k] for k in self.k_cf])
         io_d, io_q = park(i - i_c, theta)
@@ -735,6 +750,7 @@ class GridFormingVsc(Vsc):
         self.m_p = droop_pf * self.w0 / self.s_rated
         self.n_q = droop_qv * self.v_nom_peak / self.s_rated
         self.tau_f = tau_f
+        self.acc_q = 0.0                          # its reactive power since the last sample
         self.w_gf = self.w0
         self.freq_trace = []                 # (t, f)
         self.v_ramp = None                   # (s, target pu): its voltage ramped from the load flow's to the target
@@ -746,20 +762,20 @@ class GridFormingVsc(Vsc):
         v = state.v[self.ac_nodes]
         i = np.array([state.i_rl[k] for k in self.k_e])
         v_dc = float(state.v[self.p_node])
-        i_load = float(state.i_rl[self.k_dc_out])
         if v_dc < self.block_v or float(np.max(np.abs(i))) > self.block_i:
             self._block(t, state)
             return True
-        p_now = _power(v, i)
+        p_now, q_now = _power(v, i), _reactive_power(v, i)
         if self.model == 'average' and self.e_held is not None:
             state.set_source_value(self.k_src, -self._dc_drawn(float(np.dot(self.e_held, i))) / max(v_dc, 1.0))
         if self.t_sample is not None:
-            v_prev, vdc_prev, load_prev, p_prev = (v, v_dc, i_load, p_now) if self.v_prev is None else self.v_prev
+            v_prev, vdc_prev, p_prev, q_prev = (v, v_dc, p_now, q_now) if self.v_prev is None else self.v_prev
             h = t - self.t_step
             self.acc_v += 0.5 * (v_prev + v) * h
             self.acc_vdc += 0.5 * (vdc_prev + v_dc) * h
             self.acc_p += 0.5 * (p_prev + p_now) * h
-            self.v_prev, self.t_step = (v, v_dc, i_load, p_now), t
+            self.acc_q += 0.5 * (q_prev + q_now) * h
+            self.v_prev, self.t_step = (v, v_dc, p_now, q_now), t
             if t < self.t_next - 1.5 * getattr(state, 'tol', 0.0) - 1e-12:
                 return False
         elapsed = t - self.t_last
@@ -768,13 +784,14 @@ class GridFormingVsc(Vsc):
             return False
         if self.t_sample is not None:
             v, v_dc = self.acc_v / elapsed, self.acc_vdc / elapsed
-            p_now = self.acc_p / elapsed
-            self.acc_v, self.acc_vdc, self.acc_load, self.acc_p = np.zeros(3), 0.0, 0.0, 0.0
+            # Both powers the mean of each step's: the mean voltage with this instant's current, half a sample
+            # apart, read Q low by P sin(w t_sample / 2).
+            p_now, q_now = self.acc_p / elapsed, self.acc_q / elapsed
+            self.acc_v, self.acc_vdc, self.acc_p, self.acc_q = np.zeros(3), 0.0, 0.0, 0.0
             t_s, dt = self.t_next, self.t_sample
         else:
             t_s, dt = t, elapsed
         # Its power and reactive power, filtered; its droops.
-        q_now = ((v[1] - v[2]) * i[0] + (v[2] - v[0]) * i[1] + (v[0] - v[1]) * i[2]) / SQ3
         a = 1.0 - math.exp(-dt / self.tau_f)
         self.p_f += (p_now - self.p_f) * a
         self.q_f += (q_now - self.q_f) * a
@@ -807,7 +824,7 @@ class GridFormingVsc(Vsc):
         # sample's scaling set, and would chase).
         i_d, i_q = park(i, theta)
         i_mag = math.hypot(i_d, i_q)
-        v_d, v_q = park(v, theta)
+        v_d, v_q = self._park_v(v, theta)
         if self.v_ramp is not None and t_s > 0.1 * self.v_ramp[0]:
             # Its terminal against the ramp's own line: how far below it saturating cores pull it, and when.
             t_r, to = self.v_ramp

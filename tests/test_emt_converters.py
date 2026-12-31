@@ -195,6 +195,29 @@ def test_vsc_the_same_in_both_models():
     assert np.max(np.abs(a[:, 4] - s[:, 4])) < 0.01 * _i_rated_peak()
 
 
+@pytest.mark.parametrize('model', ['average', 'switching'])
+def test_sampled_vsc_draws_no_reactive_power_at_unity(model):
+    """
+    Its reactive power set to zero, a sampled VSC draws none: at the fundamental of its AC bus's voltages and
+    its currents - the circuit's own, not the controller's reading of them - within 0.2 % of its power. Its PLL
+    on the voltages' mean over a sample, taken at the sample's end, drew P tan(w t_sample / 2) and read zero.
+    """
+    sw_ = P['switching']
+    ckt, ctrl, pcc, k_e, dc, star = _vsc_floating(model)
+    sim = ckt.simulate(sw_['t_end'], sw_['dt'])                  # its last cycle: settled after the load step
+    t = sim['t']
+    cycle = 1.0 / P['f_hz']
+    sel = t >= t[-1] - cycle
+    turn = np.exp(-1j * W * t[sel])
+    s = 0j
+    for k in range(3):
+        v = np.trapezoid((sim['v'][sel, pcc[k]] - sim['v'][sel, star]) * turn, t[sel]) * 2 / cycle
+        i = np.trapezoid(sim['i_rl'][sel, k_e[k]] * turn, t[sel]) * 2 / cycle
+        s += 0.5 * v * np.conj(i)
+    assert abs(s.real) > 0.3 * P['vsc']['s_rated']
+    assert abs(s.imag) < 2e-3 * abs(s.real)
+
+
 def test_vsc_load_step_matches_simscape():
     """
     The rectifier holding its DC link at 800 V while its DC load steps up 50 %,

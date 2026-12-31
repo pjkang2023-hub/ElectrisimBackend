@@ -119,6 +119,86 @@ def test_grid_forming_pcs_islanded_against_simscape():
     assert a.freq_trace[-1][1] == pytest.approx(b.freq_trace[-1][1], abs=1e-6)
 
 
+def test_grid_forming_pcs_measures_its_reactive_power():
+    """
+    Feeding a resistance, a grid-forming PCS measures no reactive power, and feeding a resistance and a reactor
+    the reactor's. Its samples' mean voltage taken with the current at their end, half a sample apart, read
+    P sin(w t_sample / 2) low: 1.9 % of P at 5 kHz and 60 Hz, 1.6 % at 50 Hz.
+    """
+    q = P['pcs'][0]
+    zb = P['grid']['v_ll'] ** 2 / q['s_rated']
+    r, l = q['r_pu'] * zb, q['x_pu'] * zb / W
+    v = complex(math.sqrt(2 / 3) * P['grid']['v_ll'])
+    p_load = 0.8 * q['s_rated']
+    for q_load in (0.0, 0.3 * q['s_rated']):
+        i = np.conj((p_load + 1j * q_load) / (1.5 * v))
+        e = v + i * complex(r, W * l)
+        ckt = es.Circuit()
+        ang = -np.arange(3) * A120
+        bus = [ckt.node(f'bus {k}') for k in range(3)]
+        k_e = [ckt.add_rl(0, bus[k], r, l, ac=(abs(e), W, np.angle(e) + ang[k]), controlled=True) for k in range(3)]
+        for k in range(3):
+            ckt.add_r(bus[k], 0, 1.5 * abs(v) ** 2 / p_load)
+            if q_load:
+                ckt.add_rl(bus[k], 0, 0.0, 1.5 * abs(v) ** 2 / q_load / W)
+        dc = ckt.node('DC link', P['v_dc'])
+        ckt.add_c(0, dc, 1.0, w0=-P['v_dc'])
+        k_src = ckt.add_isrc(0, dc, i0=0.0)
+        k_dc = ckt.add_rl(0, dc, 1e-3, 0.0, e0=P['v_dc'])
+        ctrl = GridFormingVsc.standalone(
+            droop_pf=q['droop_pf'], droop_qv=q['droop_qv'], tau_f=P['tau_f'],
+            label='PCS', w0=W, ac_nodes=bus, k_e=k_e, k_block=[], k_src=k_src, k_dc_out=k_dc, p_node=dc,
+            r=r, l=l, i_max=P['limit_pu'] * abs(i) * 2, v_nom_peak=abs(v), block_v=0.0, block_i=1e12,
+            mode_dc='p_mw', mode_ac='q_mvar', s_rated=q['s_rated'],
+            v_ph=v, i_ph=i, e_ph=e, c_link=1.0, v_link=P['v_dc'], i_dc=0.0, t_sample=1e-4)
+        ckt.add_controller(ctrl.control)
+        ckt.start_in_ac_steady_state(W)
+        ckt.simulate(0.1, 1e-5)
+        assert ctrl.p_f == pytest.approx(p_load, rel=2e-3)
+        assert ctrl.q_f == pytest.approx(q_load, abs=2e-3 * p_load)
+
+
+def test_grid_forming_pcs_holds_its_current_limit():
+    """
+    Overloaded by a resistance, a sampled grid-forming PCS holds the same current as one controlled every step: its
+    limit scales the voltage across its reactor, both ends at the same instant. With its bus's voltage half a sample
+    behind, it held another current.
+    """
+    q = P['pcs'][0]
+    zb = P['grid']['v_ll'] ** 2 / q['s_rated']
+    r, l = q['r_pu'] * zb, q['x_pu'] * zb / W
+    v = complex(math.sqrt(2 / 3) * P['grid']['v_ll'])
+    i_max = P['limit_pu'] * math.sqrt(2) * q['s_rated'] / (math.sqrt(3) * P['grid']['v_ll'])
+    r_load = 0.7 * abs(v) / i_max                      # 1.4 times its limit at its rated voltage
+    held = {}
+    for t_sample in (None, 1e-4):
+        ckt = es.Circuit()
+        ang = -np.arange(3) * A120
+        bus = [ckt.node(f'bus {k}') for k in range(3)]
+        k_e = [ckt.add_rl(0, bus[k], r, l, ac=(abs(v), W, ang[k]), controlled=True) for k in range(3)]
+        for k in range(3):
+            ckt.add_r(bus[k], 0, r_load)
+        dc = ckt.node('DC link', P['v_dc'])
+        ckt.add_c(0, dc, 1.0, w0=-P['v_dc'])
+        k_src = ckt.add_isrc(0, dc, i0=0.0)
+        k_dc = ckt.add_rl(0, dc, 1e-3, 0.0, e0=P['v_dc'])
+        i = v / complex(r_load + r, W * l)
+        ctrl = GridFormingVsc.standalone(
+            droop_pf=q['droop_pf'], droop_qv=q['droop_qv'], tau_f=P['tau_f'],
+            label='PCS', w0=W, ac_nodes=bus, k_e=k_e, k_block=[], k_src=k_src, k_dc_out=k_dc, p_node=dc,
+            r=r, l=l, i_max=i_max, v_nom_peak=abs(v), block_v=0.0, block_i=1e12,
+            mode_dc='p_mw', mode_ac='q_mvar', s_rated=q['s_rated'],
+            v_ph=v, i_ph=i, e_ph=v, c_link=1.0, v_link=P['v_dc'], i_dc=0.0, t_sample=t_sample)
+        ckt.add_controller(ctrl.control)
+        ckt.start_in_ac_steady_state(W)
+        sim = ckt.simulate(0.1, 1e-5)
+        assert ctrl.limited_time > 0.09
+        last = sim['t'] > 0.08
+        held[t_sample] = math.sqrt(2.0 * np.mean(sim['i_rl'][last][:, k_e] ** 2)) / i_max
+    print('current held, of its limit:', held)
+    assert held[1e-4] == pytest.approx(held[None], rel=0.01)
+
+
 # --- On the drawn network ------------------------------------------------------------------------
 
 def _emt(**kw):
